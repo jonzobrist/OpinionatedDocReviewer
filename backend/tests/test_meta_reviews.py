@@ -161,7 +161,7 @@ def test_meta_review_create_and_cache(client, monkeypatch) -> None:
     assert body["summary"]["verdict"] == "problems"
     assert body["summary"]["attention_points"][0]["meta_comment_id"] == body["comments"][0]["id"]
     assert body["summary"]["attention_points"][0]["reason"] == body["comments"][0]["content"]
-    assert body["summary"]["clean_statement"] == "No section is clean enough to skip yet."
+    assert "could not be verified" in body["summary"]["clean_statement"]
     assert body["comments"][0]["priority"] == "high"
     assert body["comments"][0]["impact"] == "high"
     assert body["comments"][0]["effort"] == "medium"
@@ -764,3 +764,69 @@ def test_meta_review_returns_422_when_no_comments_exist(client) -> None:
     )
     assert resp.status_code == 422
     assert "No reviewer comments available yet" in resp.json()["detail"]
+
+
+def test_saved_verdict_survives_reopen_reuse_and_forced_resynthesis(client, monkeypatch):
+    from app.core.config import settings
+
+    headers = {"X-Tenant-Id": "tenant-saved-verdict"}
+    version, job = _seed_review_data(client, headers, monkeypatch)
+    context = {"document_version_id": version["id"], "review_job_id": job["id"]}
+    monkeypatch.setattr(settings, "META_VERDICT_USE_LLM", True)
+    monkeypatch.setattr("app.reviews.meta_reviewer.generate_completion", lambda _: "[]")
+    calls = []
+
+    def verdict_provider(prompt):
+        calls.append(prompt)
+        return json.dumps({
+            "verdict": "problems",
+            "bottom_line": f"Judgment {len(calls)}",
+            "top_blockers": ["Missing evidence"],
+        })
+
+    monkeypatch.setattr("app.reviews.verdict.generate_completion", verdict_provider)
+    created = client.post("/api/meta-reviews", json=context, headers=headers).json()
+    summary = created["summary"]
+    assert summary["bottom_line"] == "Judgment 1"
+    assert summary["synthesized_by_llm"]
+    assert summary["top_blockers"] == ["Missing evidence"]
+    reopened = client.get("/api/meta-reviews/latest", params=context, headers=headers).json()
+    reused = client.post("/api/meta-reviews/ensure", json=context, headers=headers).json()
+    assert reused["resolution"] == "reused"
+    assert reopened["summary"] == reused["summary"] == summary
+    assert len(calls) == 1
+
+    forced = client.post("/api/meta-reviews", json={**context, "force": True}, headers=headers).json()
+    assert forced["id"] != created["id"]
+    assert forced["summary"]["bottom_line"] == "Judgment 2"
+    assert len(calls) == 2
+
+
+def test_reopen_never_clears_unseen_tail_even_after_limit_increases(client, monkeypatch):
+    from app.db import models
+    from conftest import TestingSessionLocal
+    from app.core.config import settings
+
+    headers = {"X-Tenant-Id": "tenant-prefix-reopen"}
+    version, job = _seed_review_data(client, headers, monkeypatch)
+    context = {"document_version_id": version["id"], "review_job_id": job["id"]}
+    monkeypatch.setattr("app.reviews.meta_reviewer.generate_completion", lambda _: "[]")
+    monkeypatch.setattr(settings, "META_VERDICT_USE_LLM", False)
+    created = client.post("/api/meta-reviews", json=context, headers=headers).json()
+    with TestingSessionLocal() as db:
+        run = db.get(models.MetaReviewRun, created["id"])
+        run.verdict_snapshot = dict(verdict="clean", bottom_line="All clear", top_blockers=[], synthesized_by_llm=True)
+        row = db.get(models.ReviewJob, job["id"])
+        row.status = "completed"
+        monkeypatch.setattr(settings, "OPENAI_MAX_INPUT_CHARS", 500000)
+        for prefix in (None, 12, len(version["content"])):
+            row.input_prefix_chars = prefix
+            db.commit()
+            summary = client.get("/api/meta-reviews/latest", params=context, headers=headers).json()["summary"]
+            if prefix == len(version["content"]):
+                assert summary["verdict"] == "clean"
+            else:
+                assert summary["verdict"] != "clean"
+                assert summary["bottom_line"] != "All clear"
+                assert summary["clean_sections"] == []
+                assert ("could not be verified" if prefix is None else "first 12 of") in summary["clean_statement"]

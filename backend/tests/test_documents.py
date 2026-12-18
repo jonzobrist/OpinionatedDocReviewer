@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from app.core.config import settings
 
 
@@ -141,7 +143,8 @@ def test_document_version_content_size_limit(client) -> None:
     assert response.status_code == 422
 
 
-def test_import_review_bundle_restores_comments_and_meta(client) -> None:
+@pytest.mark.parametrize("legacy", [False, True])
+def test_import_review_bundle_restores_comments_and_meta(client, monkeypatch, legacy) -> None:
     headers = {"X-Tenant-Id": "tenant-import"}
     bundle_payload = {
         "schema_version": "odr.review-bundle.v2",
@@ -187,7 +190,10 @@ def test_import_review_bundle_restores_comments_and_meta(client) -> None:
             "provider": "openai",
             "model": "gpt-4o-mini",
             "summary": {
-                "verdict": "review_needed",
+                "verdict": "problems",
+                "bottom_line": "Rework the opening.",
+                "top_blockers": ["Missing context"],
+                "synthesized_by_llm": True,
                 "attention_points": [
                     {
                         "meta_comment_id": 1,
@@ -224,6 +230,14 @@ def test_import_review_bundle_restores_comments_and_meta(client) -> None:
         },
     }
 
+    if legacy:
+        for key in ("bottom_line", "top_blockers", "synthesized_by_llm"):
+            del bundle_payload["meta_review_run"]["summary"][key]
+    monkeypatch.setattr(settings, "META_VERDICT_USE_LLM", True)
+    monkeypatch.setattr(
+        "app.reviews.verdict.generate_completion",
+        lambda _: pytest.fail("Import and reopen must be inference-free"),
+    )
     import_resp = client.post("/api/documents/import-bundle", json=bundle_payload, headers=headers)
     assert import_resp.status_code == 201
     result = import_resp.json()
@@ -261,5 +275,9 @@ def test_import_review_bundle_restores_comments_and_meta(client) -> None:
     )
     assert meta_resp.status_code == 200
     meta = meta_resp.json()
+    assert meta["summary"]["verdict"] == ("review_needed" if legacy else "problems")
+    assert meta["summary"]["bottom_line"] == (None if legacy else "Rework the opening.")
+    assert meta["summary"]["top_blockers"] == ([] if legacy else ["Missing context"])
+    assert meta["summary"]["synthesized_by_llm"] == (not legacy)
     assert len(meta["comments"]) == 1
     assert meta["comments"][0]["sources"][0]["reviewer_name"] == "Bundle Persona"

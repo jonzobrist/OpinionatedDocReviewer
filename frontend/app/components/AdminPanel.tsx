@@ -2,7 +2,7 @@
 
 import React, { useEffect, useMemo, useState } from 'react';
 
-import { apiFetch } from '../../src/lib/api';
+import { ApiError, apiFetch } from '../../src/lib/api';
 import {
   AdminOverview,
   AdminUserRead,
@@ -32,6 +32,18 @@ export function AdminPanel({ libraryEntries, onStatus, onError }: AdminPanelProp
     email: '',
     role: 'default' as 'admin' | 'default'
   });
+  const [userError, setUserError] = useState('');
+  const [userNotice, setUserNotice] = useState('');
+  const [needsToken, setNeedsToken] = useState(false);
+  const [creatingUser, setCreatingUser] = useState(false);
+
+  function showUserError(error: unknown) {
+    const status = error instanceof ApiError ? error.status : null;
+    setNeedsToken(status === 401);
+    setUserError(status === 401 ? 'An administrator access token is required.'
+      : status === 403 ? 'Your account needs administrator access to manage users.'
+      : normalizeError(error));
+  }
   const [newPermission, setNewPermission] = useState({
     user_id: 0,
     permission_level: 'viewer' as 'owner' | 'editor' | 'viewer'
@@ -51,11 +63,13 @@ export function AdminPanel({ libraryEntries, onStatus, onError }: AdminPanelProp
       const users = await apiFetch<AdminUserRead[]>('/admin/users');
       const safeUsers = Array.isArray(users) ? users : [];
       setAdminUsers(safeUsers);
+      setNeedsToken(false);
+      setUserError('');
       if (safeUsers.length > 0 && newPermission.user_id === 0) {
         setNewPermission((prev) => ({ ...prev, user_id: safeUsers[0].id }));
       }
     } catch (error) {
-      onError(normalizeError(error));
+      showUserError(error);
     }
   }
 
@@ -85,10 +99,14 @@ export function AdminPanel({ libraryEntries, onStatus, onError }: AdminPanelProp
   }, [adminPermissions, selectedPermissionDocumentId]);
 
   async function handleCreateAdminUser() {
+    if (creatingUser) return;
+    setUserNotice('');
     if (!newAdminUser.name.trim() || !newAdminUser.email.trim()) {
-      onError('User name and email are required.');
+      setUserError('User name and email are required.');
       return;
     }
+    setCreatingUser(true);
+    setUserError('');
     try {
       await apiFetch<AdminUserRead>('/admin/users', {
         method: 'POST',
@@ -100,10 +118,12 @@ export function AdminPanel({ libraryEntries, onStatus, onError }: AdminPanelProp
         })
       });
       setNewAdminUser({ name: '', email: '', role: 'default' });
-      onStatus('User created.');
+      setUserNotice(`Created ${newAdminUser.email.trim()}.`);
       await refreshAdminData();
     } catch (error) {
-      onError(normalizeError(error));
+      showUserError(error);
+    } finally {
+      setCreatingUser(false);
     }
   }
 
@@ -276,7 +296,7 @@ export function AdminPanel({ libraryEntries, onStatus, onError }: AdminPanelProp
 
           <section className="admin-card">
             <div className="drawer-title">Users</div>
-            <div className="admin-user-create">
+            <form className="admin-user-create" onSubmit={(event) => { event.preventDefault(); void handleCreateAdminUser(); }}>
               <input
                 className="input"
                 placeholder="Name"
@@ -287,6 +307,7 @@ export function AdminPanel({ libraryEntries, onStatus, onError }: AdminPanelProp
               />
               <input
                 className="input"
+                type="email"
                 placeholder="Email"
                 value={newAdminUser.email}
                 onChange={(event) =>
@@ -306,10 +327,14 @@ export function AdminPanel({ libraryEntries, onStatus, onError }: AdminPanelProp
                 <option value="default">Default</option>
                 <option value="admin">Admin</option>
               </select>
-              <button className="primary-button" type="button" onClick={() => void handleCreateAdminUser()}>
-                Add User
+              <button className="primary-button" disabled={creatingUser || needsToken} type="submit">
+                {creatingUser ? 'Adding…' : 'Add User'}
               </button>
-            </div>
+            </form>
+            {userError && <div role="alert">{userError} {needsToken && (
+              <a href="/system#client-connection">Open Client Connection</a>
+            )}</div>}
+            {userNotice && <div role="status">{userNotice}</div>}
             <div className="history-list">
               {adminUsers.map((user) => (
                 <div key={user.id} className="history-item">

@@ -5,6 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 
 let mockPathname = '/';
+let reviewStatus = 'completed';
+let setupRequired = false;
+let reviewMessage: string | null = null;
 let mockSearchParams = new URLSearchParams();
 let metaLatestScenario: 'missing' | 'available' | 'pending' | 'failed' = 'missing';
 let metaStatusPollSequence: Array<'running' | 'completed' | 'failed' | 'not_found'> = [];
@@ -45,6 +48,9 @@ function json(data: unknown, status = 200) {
 
 describe('page controls', () => {
   beforeEach(() => {
+    reviewStatus = 'completed';
+    setupRequired = false;
+    reviewMessage = null;
     mockPathname = '/';
     mockSearchParams = new URLSearchParams();
     metaLatestScenario = 'missing';
@@ -170,7 +176,8 @@ describe('page controls', () => {
             id: 501,
             tenant_id: 'local-dev',
             document_version_id: 401,
-            status: 'completed',
+            status: reviewStatus,
+            status_message: reviewMessage,
             trigger: 'upload',
             provider: 'openai',
             model: 'gpt-4o-mini',
@@ -460,15 +467,19 @@ describe('page controls', () => {
       if (url.endsWith('/status')) {
         return json({
           redis: { ok: true, error: null },
-          llm: { provider: 'openai', ok: true, error: null, model: 'gpt-4o-mini' },
+          llm: { provider: 'openai', ok: !setupRequired, setup_required: setupRequired, error: null, model: 'gpt-4o-mini' },
           openai: { ok: true },
           review_queue: 'review-jobs',
           doc_repo_enabled: true
         });
       }
-      if (url.endsWith('/settings') && (!init || init.method === 'GET')) {
+      if (url.endsWith('/settings') && (!init?.method || init.method === 'GET')) {
         return json({
           llm_provider: 'openai',
+          anthropic_model: 'claude-haiku-4-5',
+          xai_model: 'grok-4.3',
+          deepseek_model: 'deepseek-flash',
+          zai_model: 'glm-5.3',
           openai_model: 'gpt-4o-mini',
           openai_max_tokens: 700,
           openai_temperature: 0.2,
@@ -509,6 +520,7 @@ describe('page controls', () => {
       if (url.endsWith('/settings') && init?.method === 'PUT') {
         const body = JSON.parse(String(init.body || '{}'));
         return json({
+          ...body,
           llm_provider: body.llm_provider ?? 'openai',
           openai_model: body.openai_model ?? 'gpt-4o-mini',
           openai_max_tokens: body.openai_max_tokens ?? 700,
@@ -887,6 +899,19 @@ describe('page controls', () => {
     expect(await screen.findByRole('button', { name: 'Refresh' })).toBeTruthy();
   });
 
+  it.each([
+    ['retrying', 'Retry in progress', 'Attempt 2 of 3.'],
+    ['partial', 'Review incomplete', '1 of 2 reviewers failed.'],
+    ['failed', 'Review failed', 'The provider denied access.']
+  ])('shows the selected review outcome for %s', async (status, heading, message) => {
+    reviewStatus = status;
+    reviewMessage = message;
+    mockSearchParams = new URLSearchParams('doc=101&mode=meta');
+    render(<HomePage />);
+    expect(await screen.findByText(heading)).toBeTruthy();
+    expect(await screen.findByText(message)).toBeTruthy();
+  });
+
   it('restores individual mode from URL query state', async () => {
     metaLatestScenario = 'available';
     mockPathname = '/';
@@ -990,23 +1015,21 @@ describe('page controls', () => {
     expect(await screen.findByText('Clarify the opening section to reduce ambiguity.')).toBeTruthy();
   });
 
-  it('refresh falls back to latest available comments when selected run is empty', async () => {
+  it('refresh confirms and requests a fresh full review without a previous reviewer filter', async () => {
     mockPathname = '/';
     mockSearchParams = new URLSearchParams('doc=101');
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValue(true);
     render(<HomePage />);
     const refresh = await screen.findByRole('button', { name: 'Refresh' });
+    const starts = () => vi.mocked(fetch).mock.calls.filter(([url, init]) =>
+      String(url).endsWith('/review-jobs') && init?.method === 'POST');
     fireEvent.click(refresh);
-    await screen.findByText(/Loaded 1 comments from latest available run\./i);
-
-    const calls = (global.fetch as unknown as ReturnType<typeof vi.fn>).mock.calls.map((args) =>
-      String(args[0])
-    );
-    expect(calls.some((url) => url.includes('/comments?document_version_id=401&review_job_id=501'))).toBe(true);
-    expect(
-      calls.some(
-        (url) => url.includes('/comments?document_version_id=401') && !url.includes('review_job_id=')
-      )
-    ).toBe(true);
+    await waitFor(() => expect(confirm).toHaveBeenCalledTimes(1));
+    expect(starts()).toHaveLength(0);
+    fireEvent.click(refresh);
+    await waitFor(() => expect(starts()).toHaveLength(1));
+    expect(JSON.parse(String(starts()[0][1]?.body))).toEqual({ document_version_id: 401, trigger: 'manual' });
+    confirm.mockRestore();
   });
 
   it('updates URL immediately after upload and restores uploaded context from URL', async () => {
@@ -1048,6 +1071,60 @@ describe('page controls', () => {
       );
       expect(calls.some((url) => url.includes('/documents/303/versions'))).toBe(true);
     });
+  });
+
+  it('redirects the review workspace to provider setup before an automatic run', async () => {
+    setupRequired = true;
+    mockSearchParams = new URLSearchParams('doc=101&run=1');
+    render(<HomePage />);
+    await waitFor(() => expect(replaceMock).toHaveBeenCalledWith('/system?setup=provider'));
+    expect(vi.mocked(fetch).mock.calls.some(([url, init]) =>
+      String(url).endsWith('/review-jobs') && init?.method === 'POST')).toBe(false);
+  });
+
+  it.each([
+    ['anthropic', 'Anthropic', 'claude-haiku-4-5'],
+    ['xai', 'xAI', 'grok-4.3'],
+    ['deepseek', 'DeepSeek', 'deepseek-flash'],
+    ['zai', 'Z.AI', 'glm-5.3']
+  ])('loads the %s preset and saves its edited model and credential', async (id, label, model) => {
+    mockPathname = '/system';
+    render(<HomePage />);
+    fireEvent.change(await screen.findByLabelText('Provider'), {target: {value: id}});
+    expect((screen.getByLabelText('Model ID') as HTMLInputElement).value).toBe(model);
+    expect(screen.queryByLabelText('Bedrock Region')).toBeNull();
+    expect(screen.queryByLabelText('OpenAI API key')).toBeNull();
+    fireEvent.change(screen.getByLabelText('Model ID'), {target: {value: 'custom'}});
+    fireEvent.change(screen.getByLabelText(label + ' API key'), {target: {value: 'placeholder'}});
+    fireEvent.click(screen.getByRole('button', {name: 'Save Backend Settings'}));
+    await screen.findByText('Settings saved.');
+    const put = vi.mocked(fetch).mock.calls.find(([url, init]) => String(url).endsWith('/settings') && init?.method === 'PUT');
+    const body = JSON.parse(String(put?.[1]?.body));
+    expect(body.llm_provider).toBe(id);
+    expect(body[id + '_model']).toBe('custom');
+    expect(body[id + '_api_key']).toBe('placeholder');
+    expect(body.openai_api_key).toBeUndefined();
+  });
+
+  it('shows credentials for the selected provider and saves them together', async () => {
+    mockPathname = '/system';
+    setupRequired = true;
+    render(<HomePage />);
+    const key = await screen.findByLabelText('OpenAI API key');
+    expect(key.getAttribute('type')).toBe('password');
+    fireEvent.change(key, {target: {value: 'unused'}});
+    fireEvent.change(screen.getByLabelText('Provider'), {target: {value: 'bedrock'}});
+    expect(screen.queryByLabelText('OpenAI API key')).toBeNull();
+    fireEvent.change(screen.getByLabelText('AWS access key ID'), {target: {value: 'test-id'}});
+    fireEvent.change(screen.getByLabelText('AWS secret access key'), {target: {value: 'test-secret'}});
+    fireEvent.click(screen.getByRole('button', {name: 'Save Backend Settings'}));
+    expect(await screen.findByText('Settings saved.')).toBeTruthy();
+    const call = vi.mocked(fetch).mock.calls.find(([url, init]) => String(url).endsWith('/settings') && init?.method === 'PUT');
+    const payload = JSON.parse(String(call?.[1]?.body));
+    expect(payload.llm_provider).toBe('bedrock');
+    expect(payload.bedrock_aws_secret_access_key).toBe('test-secret');
+    expect(payload.openai_api_key).toBeUndefined();
+    expect((screen.getByLabelText('AWS secret access key') as HTMLInputElement).value).toBe('');
   });
 
   it('saves system settings to localStorage', async () => {
@@ -1124,6 +1201,74 @@ describe('page controls', () => {
     });
 
     expect(await screen.findByText('No agents match your search.')).toBeTruthy();
+  });
+
+  it.each(['/admin', '/library', '/history', '/agents', '/system'])('keeps %s open when a provider is missing', async path => {
+    mockPathname = path;
+    setupRequired = true;
+    render(<HomePage />);
+    await screen.findByText(/LLM provider issue/i);
+    expect(replaceMock).not.toHaveBeenCalledWith('/system?setup=provider');
+    expect(pushMock).not.toHaveBeenCalledWith('/system?setup=provider');
+  });
+
+  it('keeps Client Connection available after a 401 and reloads settings with the saved token', async () => {
+    mockPathname = '/system';
+    mockSearchParams = new URLSearchParams('setup=provider');
+    const original = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation((url, init) => {
+      if (String(url).endsWith('/settings') && new Headers(init?.headers).get('Authorization') !== 'Bearer test-token') {
+        return Promise.resolve(json({detail: 'Missing bearer token'}, 401));
+      }
+      return original(url, init);
+    });
+    render(<HomePage />);
+    expect(await screen.findByText(/An administrator must authenticate/)).toBeTruthy();
+    const selector = screen.getByLabelText('Provider') as HTMLSelectElement;
+    expect(Array.from(selector.options, option => option.value)).toEqual(['openai', 'bedrock', 'anthropic', 'xai', 'deepseek', 'zai']);
+    fireEvent.change(selector, {target: {value: 'deepseek'}});
+    expect((screen.getByLabelText('Model ID') as HTMLInputElement).value).toBe('deepseek-flash');
+    fireEvent.change(screen.getByLabelText('DeepSeek API key'), {target: {value: 'test-draft'}});
+    const save = screen.getByRole('button', {name: 'Save Backend Settings'}) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText('OIDC/JWT Access Token'), {target: {value: 'test-token'}});
+    fireEvent.click(screen.getByRole('button', {name: 'Save Connection'}));
+    await waitFor(() => expect(save.disabled).toBe(false));
+    expect((screen.getByLabelText('DeepSeek API key') as HTMLInputElement).value).toBe('test-draft');
+    fireEvent.click(save);
+    await screen.findByText('Settings saved.');
+  });
+
+  it('shows an Add User authentication failure beside the form', async () => {
+    mockPathname = '/admin';
+    const original = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation((url, init) =>
+      String(url).endsWith('/admin/users') ? Promise.resolve(json({detail: 'Missing bearer token'}, 401)) : original(url, init));
+    render(<HomePage />);
+    expect(await screen.findByRole('link', {name: 'Open Client Connection'})).toBeTruthy();
+    expect((screen.getByRole('button', {name: 'Add User'}) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('adds a user and displays the saved record after refresh', async () => {
+    mockPathname = '/admin';
+    const original = vi.mocked(fetch).getMockImplementation()!;
+    let saved: Record<string, unknown> | null = null;
+    vi.mocked(fetch).mockImplementation((url, init) => {
+      if (String(url).endsWith('/admin/users')) {
+        if (init?.method === 'POST') {
+          saved = {...JSON.parse(String(init.body)), id: 42, created_at: new Date().toISOString()};
+          return Promise.resolve(json(saved, 201));
+        }
+        return Promise.resolve(json(saved ? [saved] : []));
+      }
+      return original(url, init);
+    });
+    render(<HomePage />);
+    fireEvent.change(await screen.findByPlaceholderText('Name'), {target: {value: 'Casey'}});
+    fireEvent.change(screen.getByPlaceholderText('Email'), {target: {value: 'casey@example.org'}});
+    fireEvent.click(screen.getByRole('button', {name: 'Add User'}));
+    expect(await screen.findByText('Created casey@example.org.')).toBeTruthy();
+    expect(await screen.findByText('Casey · casey@example.org')).toBeTruthy();
   });
 
   it('opens admin overlay from route', async () => {

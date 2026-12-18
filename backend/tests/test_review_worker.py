@@ -21,7 +21,6 @@ from app.reviews.parsing import (
 from app.reviews.prompt_builder import REQUIRED_PERSONA_EXECUTION_SPEC_FIELDS
 from app.reviews.worker import (
     _auto_trigger_meta_synthesis,
-    _generate_with_timeout_retry,
     retry_failed_persona_in_job,
     run_review_job,
 )
@@ -206,6 +205,16 @@ def test_review_worker_executes_personas_in_sort_order_then_id(monkeypatch) -> N
         db.close()
 
 
+def _seed_failed_reviewer(db, job, persona):
+    job.status = "failed"
+    db.add(models.Comment(
+        tenant_id=job.tenant_id, document_version_id=job.document_version_id,
+        review_job_id=job.id, persona_id=persona.id, text="Review failed: provider unavailable",
+        excerpt="", start_offset=0, end_offset=0, output_metadata={"violations": ["review_failed"]},
+    ))
+    db.commit()
+
+
 def test_retry_failed_persona_uses_full_persona_contract_payload(monkeypatch) -> None:
     db = SessionLocal()
     try:
@@ -249,6 +258,8 @@ def test_retry_failed_persona_uses_full_persona_contract_payload(monkeypatch) ->
             _capture_generate_comments_for_spec,
         )
 
+        monkeypatch.setattr("app.reviews.worker.settings.META_AUTO_SYNTHESIS_ENABLED", False)
+        _seed_failed_reviewer(db, job, persona)
         added = retry_failed_persona_in_job(job.id, tenant_id, persona.id)
         assert added == 1
         assert len(captured_specs) == 1
@@ -301,6 +312,8 @@ def test_retry_failed_persona_normalizes_output_metadata_schema(monkeypatch) -> 
             ],
         )
 
+        monkeypatch.setattr("app.reviews.worker.settings.META_AUTO_SYNTHESIS_ENABLED", False)
+        _seed_failed_reviewer(db, job, persona)
         added = retry_failed_persona_in_job(job.id, tenant_id, persona.id)
         assert added == 1
 
@@ -346,6 +359,8 @@ def test_retry_failed_persona_persists_failure_fallback_metadata(monkeypatch) ->
             _raise_generation_error,
         )
 
+        monkeypatch.setattr("app.reviews.worker.settings.META_AUTO_SYNTHESIS_ENABLED", False)
+        _seed_failed_reviewer(db, job, persona)
         added = retry_failed_persona_in_job(job.id, tenant_id, persona.id)
         assert added == 1
 
@@ -569,10 +584,11 @@ def test_retry_failed_persona_recomputes_review_job_quality_telemetry(monkeypatc
         )
         assert persona is not None
 
-        monkeypatch.setattr(
-            "app.reviews.worker.generate_comments_for_spec",
-            lambda _persona_spec, _content: ["Initial unstructured output"],
-        )
+        def initial_review(spec, content):
+            if spec["id"] == persona.id:
+                raise ValueError("Invalid request")
+            return ["Initial unstructured output"]
+        monkeypatch.setattr("app.reviews.worker.generate_comments_for_spec", initial_review)
         run_review_job(job.id, tenant_id)
 
         db.refresh(job)
@@ -592,8 +608,9 @@ def test_retry_failed_persona_recomputes_review_job_quality_telemetry(monkeypatc
 
         assert added == 1
         db.refresh(job)
-        assert job.quality_telemetry["total_comments"] == before_total + 1
-        assert job.quality_telemetry["per_persona"][str(persona.id)]["total_comments"] == before_persona_total + 1
+        assert job.status == "completed"
+        assert job.quality_telemetry["total_comments"] == before_total
+        assert job.quality_telemetry["per_persona"][str(persona.id)]["total_comments"] == before_persona_total
         assert job.quality_telemetry["violation_count_by_type"][VIOLATION_REVIEW_FAILED] == 0
     finally:
         db.close()
@@ -811,58 +828,37 @@ def _assert_review_failed_metadata_contract(output_metadata: dict, output_requir
     assert output_metadata["truncated"] is False
 
 
-def test_generate_with_timeout_retry_retries_on_timeout(monkeypatch) -> None:
-    calls = {"count": 0}
-    sleep_calls: list[int] = []
+@pytest.mark.parametrize("recover", [False, True])
+def test_transient_review_retries_only_failed_reviewer_and_reports_progress(monkeypatch, recover):
+    tenant = f"tenant-retry-{uuid4().hex}"
+    with SessionLocal() as db:
+        _, job = _seed_review_context_without_personas(db, tenant)
+        first = _create_persona(db, tenant, name="First", sort_order=1)
+        second = _create_persona(db, tenant, name="Second", sort_order=2)
+        calls = {first.id: 0, second.id: 0}
+        def generate(spec, content):
+            pid = spec["id"]
+            calls[pid] += 1
+            if pid == second.id and (not recover or calls[pid] < 3):
+                raise ConnectionError("connection lost")
+            return ["Finding"]
+        statuses = []
+        def backoff(seconds):
+            db.refresh(job)
+            statuses.append((seconds, job.status, job.status_message))
 
-    def _fake_generate(_prompt: str) -> str:
-        calls["count"] += 1
-        if calls["count"] < 3:
-            raise TimeoutError("request timed out")
-        return "- \"a\" :: ok"
-
-    monkeypatch.setattr("app.reviews.worker.generate_completion", _fake_generate)
-    monkeypatch.setattr("app.reviews.worker.time.sleep", lambda seconds: sleep_calls.append(seconds))
-    output = _generate_with_timeout_retry("prompt")
-    assert output == '- "a" :: ok'
-    assert calls["count"] == 3
-    assert sleep_calls == [1, 2]
-
-
-def test_generate_with_timeout_retry_raises_after_max_attempts_with_backoff(monkeypatch) -> None:
-    calls = {"count": 0}
-    sleep_calls: list[int] = []
-
-    def _always_timeout(_prompt: str) -> str:
-        calls["count"] += 1
-        raise TimeoutError("request timed out")
-
-    monkeypatch.setattr("app.reviews.worker.generate_completion", _always_timeout)
-    monkeypatch.setattr("app.reviews.worker.time.sleep", lambda seconds: sleep_calls.append(seconds))
-
-    with pytest.raises(TimeoutError, match="timed out after 3 attempts"):
-        _generate_with_timeout_retry("prompt")
-
-    assert calls["count"] == 3
-    assert sleep_calls == [1, 2]
-
-
-def test_generate_with_timeout_retry_does_not_retry_non_timeout_provider_error(monkeypatch) -> None:
-    calls = {"count": 0}
-    sleep_calls: list[int] = []
-
-    def _provider_failure(_prompt: str) -> str:
-        calls["count"] += 1
-        raise RuntimeError("provider unavailable")
-
-    monkeypatch.setattr("app.reviews.worker.generate_completion", _provider_failure)
-    monkeypatch.setattr("app.reviews.worker.time.sleep", lambda seconds: sleep_calls.append(seconds))
-
-    with pytest.raises(RuntimeError, match="provider unavailable"):
-        _generate_with_timeout_retry("prompt")
-
-    assert calls["count"] == 1
-    assert sleep_calls == []
+        monkeypatch.setattr("app.reviews.worker.settings.DOC_REPO_ENABLED", False)
+        monkeypatch.setattr("app.reviews.worker.settings.META_AUTO_SYNTHESIS_ENABLED", False)
+        monkeypatch.setattr("app.reviews.worker.generate_comments_for_spec", generate)
+        monkeypatch.setattr("app.reviews.worker.time.sleep", backoff)
+        run_review_job(job.id, tenant)
+        db.refresh(job)
+        assert job.status == ("completed" if recover else "partial")
+        assert calls == {first.id: 1, second.id: 3}
+        assert [(delay, status) for delay, status, _ in statuses] == [(1, "retrying"), (2, "retrying")]
+        assert "Attempt 2 of 3" in statuses[0][2]
+        assert "Attempt 3 of 3" in statuses[1][2]
+        assert db.query(models.Comment).filter_by(review_job_id=job.id, tenant_id=tenant).count() == 2
 
 
 def test_run_review_job_timeout_path_persists_deterministic_fallback_comment(monkeypatch) -> None:
@@ -888,7 +884,7 @@ def test_run_review_job_timeout_path_persists_deterministic_fallback_comment(mon
         run_review_job(job.id, tenant_id)
 
         db.refresh(job)
-        assert job.status == "completed"
+        assert job.status == "failed"
 
         comments = (
             db.query(models.Comment)
@@ -937,7 +933,7 @@ def test_run_review_job_provider_failure_path_persists_deterministic_fallback_co
         run_review_job(job.id, tenant_id)
 
         db.refresh(job)
-        assert job.status == "completed"
+        assert job.status == "failed"
 
         comments = (
             db.query(models.Comment)
@@ -949,7 +945,7 @@ def test_run_review_job_provider_failure_path_persists_deterministic_fallback_co
             .all()
         )
         assert len(comments) == 1
-        assert comments[0].text.startswith("Review failed: provider unavailable")
+        assert "1 of 3 attempts used" in comments[0].text
         _assert_review_failed_metadata_contract(comments[0].output_metadata, persona.output_requirements)
 
         assert calls["count"] == 1
@@ -961,3 +957,46 @@ def test_run_review_job_provider_failure_path_persists_deterministic_fallback_co
         assert telemetry["violation_count_by_type"][VIOLATION_REVIEW_FAILED] == 1
     finally:
         db.close()
+
+
+def test_review_includes_final_change_with_all_current_reviewers(client, monkeypatch):
+    from conftest import TestingSessionLocal
+
+    monkeypatch.setattr("app.reviews.worker.SessionLocal", TestingSessionLocal)
+    tenant = f"prefix-{uuid4().hex}"
+    monkeypatch.setattr("app.reviews.worker.settings.DOC_REPO_ENABLED", False)
+    monkeypatch.setattr("app.reviews.worker.settings.META_AUTO_SYNTHESIS_ENABLED", False)
+    monkeypatch.setattr("app.reviews.worker.settings.OPENAI_MAX_INPUT_CHARS", 12000)
+    with TestingSessionLocal() as db:
+        version, job = _seed_review_context(db, tenant)
+        version.content = "# Overview\n" + "word " * 2500 + "\n# Exceptions\nContractors may apply."
+        db.commit()
+        monkeypatch.setattr("app.reviews.worker.generate_completion", lambda _: "[]")
+        run_review_job(job.id, tenant)
+        disabled = db.query(models.Persona).filter_by(tenant_id=tenant).first()
+        disabled.is_active = False
+        db.commit()
+        added = _create_persona(db, tenant, name="New reader", sort_order=200)
+        current = {p.id for p in db.query(models.Persona).filter_by(tenant_id=tenant, is_active=True)}
+        assert added.id in current and disabled.id not in current
+        refresh = models.ReviewJob(tenant_id=tenant, document_version_id=version.id, trigger="manual")
+        db.add(refresh)
+        db.commit()
+        seen = set()
+
+        def review(spec, passage):
+            assert len(passage) <= 12000
+            if "Contractors may apply" in passage:
+                seen.add(spec["id"])
+                return ['Check "Contractors may apply" for changed obligation.']
+            return []
+
+        monkeypatch.setattr("app.reviews.worker.generate_comments_for_spec", review)
+        run_review_job(refresh.id, tenant)
+        db.refresh(refresh)
+        assert seen == current
+        assert refresh.status == "completed"
+        assert refresh.input_prefix_chars == len(version.content)
+        rows = db.query(models.Comment).filter_by(review_job_id=refresh.id).all()
+        assert len(rows) == len(current)
+        assert all(row.start_offset == version.content.index("Contractors") for row in rows)

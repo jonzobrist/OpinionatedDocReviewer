@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_serializer
 
 from app.reviews.quality_telemetry import build_empty_review_quality_telemetry
 
@@ -31,16 +31,22 @@ class ReviewJobRead(BaseModel):
     tenant_id: str
     document_version_id: int
     status: str = Field(min_length=1, max_length=50)
+    status_message: str | None = None
     trigger: str
     provider: str
     model: str
     generation_index: int | None = Field(default=None, ge=1)
     is_latest_for_version: bool | None = None
     comment_count: int = Field(default=0, ge=0)
+    input_prefix_chars: int | None = Field(default=None, ge=0)
     quality_telemetry: ReviewJobQualitySummaryRead = Field(
         default_factory=lambda: ReviewJobQualitySummaryRead(**build_empty_review_quality_telemetry())
     )
     completed_at: datetime | None
     created_at: datetime
+
+    @field_serializer("input_prefix_chars")
+    def submitted_extent(self, value: int | None) -> int | None:
+        return value if self.status == "completed" else None
 
     model_config = ConfigDict(from_attributes=True)

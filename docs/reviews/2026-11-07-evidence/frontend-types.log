@@ -1,0 +1,2 @@
+tests/pageControls.test.tsx(926,21): error TS2352: Conversion of type 'null' to type 'HTMLElement' may be a mistake because neither type sufficiently overlaps with the other. If this was intentional, convert the expression to 'unknown' first.
+tests/uploadFlow.test.ts(22,5): error TS2578: Unused '@ts-expect-error' directive.

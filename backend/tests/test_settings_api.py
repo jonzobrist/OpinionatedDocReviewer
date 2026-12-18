@@ -126,3 +126,53 @@ def test_settings_get_and_update(client, monkeypatch) -> None:
         settings.META_MAX_DIRECTIVES_PER_GROUP = original["META_MAX_DIRECTIVES_PER_GROUP"]
         settings.META_GLOBAL_DEDUPE_THRESHOLD = original["META_GLOBAL_DEDUPE_THRESHOLD"]
         settings.OPENAI_API_KEY = original["OPENAI_API_KEY"]
+
+
+def test_provider_setup_persists_and_is_loaded_by_queued_worker(client, monkeypatch, tmp_path):
+    from app.reviews import worker
+    from app.api import settings as settings_api
+    from app.core.config import Settings
+
+    monkeypatch.setenv("ODR_CONFIG_PATH", str(tmp_path / "settings.toml"))
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    runtime = Settings(LLM_PROVIDER="openai", OPENAI_API_KEY=None)
+    monkeypatch.setattr(settings_api, "settings", runtime)
+    monkeypatch.setattr("app.reviews.llm_provider.settings", runtime)
+    headers = {"X-Tenant-Id": "provider-setup"}
+    assert client.get("/api/status").json()["llm"]["setup_required"] is True
+    payload = client.get("/api/settings", headers=headers).json()
+    payload.update(openai_api_key="test-placeholder", meta_agent_system_prompt="First line\nSecond line")
+    response = client.put("/api/settings", headers=headers, json=payload)
+    assert response.status_code == 200
+    assert response.json()["openai_api_key_set"]
+    assert "test-placeholder" not in response.text
+    assert not client.get("/api/status").json()["llm"]["setup_required"]
+    worker_settings = Settings(OPENAI_API_KEY=None)
+    monkeypatch.setattr(worker, "settings", worker_settings)
+    observed = []
+    monkeypatch.setattr(worker, "run_review_job", lambda *_: observed.append(worker_settings.OPENAI_API_KEY))
+    worker.run_queued_review_job(1, "provider-setup")
+    assert observed == ["test-placeholder"]
+    assert Settings().META_AGENT_SYSTEM_PROMPT == "First line\nSecond line"
+
+
+def test_new_provider_settings_round_trip_and_key_isolation(client, monkeypatch):
+    from app.api import settings as settings_api
+    from app.core.config import Settings
+
+    monkeypatch.setattr(settings_api, "settings", Settings(OPENAI_API_KEY="existing"))
+    monkeypatch.setattr(settings_api, "save_config_values", lambda _: None)
+    headers = {"X-Tenant-Id": "provider-test"}
+    for provider in ("anthropic", "xai", "deepseek", "zai"):
+        config = client.get("/api/settings", headers=headers).json()
+        assert config[f"{provider}_model"]
+        assert config["provider_endpoints"][provider].startswith("https://")
+        config.update(llm_provider=provider)
+        config[f"{provider}_api_key"] = "test-key-value"
+        config[f"{provider}_model"] = "custom-model"
+        response = client.put("/api/settings", headers=headers, json=config)
+        assert response.status_code == 200
+        assert response.json()[f"{provider}_api_key_set"]
+        assert response.json()[f"{provider}_model"] == "custom-model"
+        assert response.json()["openai_api_key_set"]
+        assert "test-key-value" not in response.text

@@ -66,6 +66,12 @@ export function buildHeaders() {
   };
 }
 
+export class ApiError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
 export async function apiFetch<T>(path: string, init?: RequestInit) {
   const base = getApiBase();
   const response = await fetch(`${base}${path}`, {
@@ -77,8 +83,15 @@ export async function apiFetch<T>(path: string, init?: RequestInit) {
   });
 
   if (!response.ok) {
-    const message = await response.text();
-    throw new Error(message || `Request failed: ${response.status}`);
+    const body = await response.text();
+    let message = body;
+    try {
+      const detail = JSON.parse(body).detail;
+      if (typeof detail === 'string') message = detail;
+    } catch {
+      // A proxy may return a plain-text error.
+    }
+    throw new ApiError(response.status, message || `Request failed: ${response.status}`);
   }
 
   if (response.status === 204) {

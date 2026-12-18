@@ -1,3 +1,35 @@
+# Preserving author intent through revisions
+
+## Operating theory · 2026-12-18
+
+ODR should minimize how much a human must reread to establish that a revision still communicates what the author intends to the intended audience. Measure active human review time at equal or better detection of material changes. A faster approval that misses a new commitment is a failure.
+
+A revision has three sources of evidence. The accepted version tells us what was previously approved. The author's brief tells us who should understand what, which language is deliberate, and what this revision should change. An independent reading of the new text tells us what a reader might reasonably infer. Disagreement between those sources deserves human judgment.
+
+For example, changing “must report” to “should report” weakens an obligation. If the author asked for shorter prose, surface the conflict. If the author explicitly intended to make reporting optional, record the aligned change and check for contradictory requirements elsewhere. If intent is unknown, ask about the obligation instead of silently assuming consent.
+
+## How to test the theory
+
+1. Compare against an explicitly accepted version. Account for additions, deletions, moves, and changes to definitions that affect unchanged passages.
+2. Ask a reader persona to extract promises, permissions, exceptions and likely actions using the audience description, before revealing the desired takeaway. Compare the interpretation with the brief afterward. Validate predictions with real readers.
+3. Use focused reviewers for meaning, language precision and consistency. Consolidate overlapping concerns into decisions with before/after evidence, reader consequence and a proposed action. Keep all material findings accessible beyond the first five.
+4. Let people accept, restore, revise or escalate. Reuse decisions while the wording, intent and relevant context remain valid. Reopen them when those dependencies change.
+5. Report missing input, reviewer failures and uncertainty explicitly. Input submission proves only what was sent. A missing comment cannot establish that an unseen passage is safe.
+
+## Current direction
+
+Version history, persona contracts, anchored comments and saved synthesis provide the starting point. The worker reviews one version in bounded passages. A complete run establishes input submission, while cross-passage interpretation and comparison against an accepted baseline still need validation. The [active roadmap](docs/plans/roadmap.md) sequences coverage, evaluation, comparison and human decisions. The [November assessment](docs/plans/2026-11-07-project-review.md) records the earlier baseline. The broader-product direction and focused private beta remain in scope. Shared use requires verified authorization and operational safeguards.
+
+## Open questions
+
+- Which document types carry the greatest cost of rereading or missing a one-word change?
+- How little author input can distinguish deliberate language from accidental drift?
+- Which changes do readers actually misunderstand, and when does the simulated reader overpredict confusion?
+- How much evidence do reviewers need before they trust a collapsed edit?
+
+<details>
+<summary>Earlier multi-lens theory and strategy, retained for historical context</summary>
+
 # Theory: ODR as Multi-Lens Document Intelligence
 
 ## Problem
@@ -21,6 +53,8 @@ ODR works because document review is fundamentally a multi-perspective problem, 
 **The API/frontend split is architectural, not incidental.** The review engine, persona management, and document storage are a platform. The web UI is one consumer. A CLI, mobile apps, and third-party integrations are equally valid frontends. This means the API surface is the real product boundary — the frontend is a reference implementation.
 
 ## Strategy
+
+**Assessment update (2026-11-07):** The strategy below records the earlier direction, not an up-to-date implementation queue. The local assessment at `eb6ca46` verifies that persona contract integration, verdict/top-five summary UI, and persona bundle import/export are implemented. The next proposed emphasis is trustworthy coverage/outcomes, complete document authorization, stable persisted verdicts, and end-to-end usefulness evidence. See [dated assessment](docs/plans/2026-11-07-project-review.md) and [proposed roadmap](docs/plans/2026-11-07-roadmap.md). Jon subsequently selected **broader product development** on 2026-11-07, superseding the personal-use-first assumption. The proposed path is a focused private beta with target-user validation alongside trust/reliability fixes. Audience, hosting model, pricing, and public launch remain unselected; a broader-product direction is not authorization for deployment or spend.
 
 The work follows three interconnected tracks:
 
@@ -49,3 +83,5 @@ The work follows three interconnected tracks:
 **How does the storage layer evolve?** Git-backed document history works for single-instance use. Multi-user concurrent editing, versioning across teams, and mobile sync push toward a more sophisticated backend. The current SQLite + git approach will need to be revisited for real multi-user deployment.
 
 **What does the CLI look like?** The API is ready for non-web consumers. A CLI that pipes documents through ODR and returns structured feedback would unlock CI/CD integration (review docs on PR), editor plugins, and agent workflows. The interface design matters — JSON output for machines, formatted output for humans.
+
+</details>

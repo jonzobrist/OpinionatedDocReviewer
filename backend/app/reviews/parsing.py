@@ -54,6 +54,8 @@ SEVERITY_PATTERN = re.compile(r"^\s*\[(low|medium|high)\]", re.IGNORECASE)
 class ParsedComment:
     text: str
     output_metadata: dict
+    source_start: int = 0
+    source_end: int | None = None
 
 
 def normalize_output_requirements(requirements: dict | None) -> dict:
@@ -223,7 +225,10 @@ def persist_comment_payloads(
         normalized = normalize_comment_text(comment.text)
         if not normalized:
             continue
-        excerpt, start, end = extract_excerpt(content, normalized)
+        passage = content[comment.source_start:comment.source_end]
+        excerpt, start, end = extract_excerpt(passage, normalized)
+        start += comment.source_start
+        end += comment.source_start
         payloads.append(
             (
                 normalized,

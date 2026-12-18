@@ -662,6 +662,14 @@ main {
   border-left-width: 4px;
 }
 
+.meta-summary-panel.review-status-failed {
+  border-left: 3px solid var(--danger-500);
+}
+.meta-summary-panel.review-status-partial,
+.meta-summary-panel.review-status-retrying {
+  border-left: 3px solid var(--warning-500);
+}
+
 .meta-summary-panel {
   display: grid;
   gap: 12px;
@@ -1532,6 +1540,12 @@ main {
   padding: 14px;
 }
 
+.provider-secret {
+  margin-top: 12px;
+  display: grid;
+  gap: 4px;
+}
+
 .system-card-span {
   grid-column: span 2;
 }
@@ -1847,10 +1861,10 @@ main {
     grid-template-columns: 1fr;
   }
   .system-overlay {
-    position: static;
-    inset: auto;
-    margin-top: 20px;
-    height: auto;
+    inset: 76px 8px 8px;
+  }
+  .system-header, .system-status-pills, .system-footer {
+    flex-wrap: wrap;
   }
   .system-shell {
     padding: 20px;

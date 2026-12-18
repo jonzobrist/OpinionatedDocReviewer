@@ -241,3 +241,49 @@ def test_retry_failed_persona_endpoint(client, monkeypatch) -> None:
     )
     assert retry_resp.status_code == 200
     assert retry_resp.json()["status"] == "retried"
+
+
+def test_failed_reviewer_recovery_through_api(client, monkeypatch):
+    from app.core.config import settings
+    from app.reviews import worker
+    from conftest import TestingSessionLocal
+
+    headers = {"X-Tenant-Id": "tenant-retry-recovery"}
+    monkeypatch.setattr(settings, "REVIEW_INLINE", True)
+    monkeypatch.setattr(settings, "DOC_REPO_ENABLED", False)
+    monkeypatch.setattr(settings, "META_AUTO_SYNTHESIS_ENABLED", False)
+    monkeypatch.setattr(worker, "SessionLocal", TestingSessionLocal)
+    calls = []
+    def unavailable(spec, content):
+        calls.append(spec["id"])
+        raise ConnectionError("sensitive internal detail")
+
+    monkeypatch.setattr(worker, "generate_comments_for_spec", unavailable)
+    monkeypatch.setattr(worker.time, "sleep", lambda _: None)
+    doc = client.post("/api/documents", json={"title": "Retry"}, headers=headers).json()
+    version = client.post(
+        f"/api/documents/{doc['id']}/versions", headers=headers,
+        json={"version_label": "v1", "content": "Sample document."},
+    ).json()
+    persona = client.post("/api/personas", headers=headers, json={
+        "name": "Reviewer", "system_prompt": "Review", "is_active": True,
+    }).json()
+    job = client.post("/api/review-jobs", headers=headers, json={"document_version_id": version["id"]}).json()
+    assert job["status"] == "failed"
+    assert "3 of 3 attempts" in job["status_message"]
+    assert "sensitive" not in job["status_message"]
+    assert calls.count(persona["id"]) == 3
+    assert client.post("/api/meta-reviews/ensure", headers=headers, json={
+        "document_version_id": version["id"], "review_job_id": job["id"]
+    }).status_code == 422
+    retry_url = f"/api/review-jobs/{job['id']}/retry-persona/{persona['id']}"
+    assert client.post(retry_url, headers=headers).json()["status"] == "failed"
+    assert calls.count(persona["id"]) == 6
+    monkeypatch.setattr(worker, "generate_comments_for_spec", lambda *_: [])
+    result = client.post(retry_url, headers=headers)
+    assert result.status_code == 200
+    assert result.json()["status"] == "retried"
+    assert result.json()["comments_added"] == 0
+    assert client.post(retry_url, headers=headers).status_code == 409
+    jobs = client.get("/api/review-jobs", params={"document_version_id": version["id"]}, headers=headers).json()
+    assert jobs[0]["status"] in {"completed", "partial"}

@@ -1,0 +1,19 @@
+
+ RUN  v4.0.18 /work/frontend
+
+ ✓ tests/status.test.ts (1 test) 1ms
+ ✓ tests/agentThemes.test.ts (2 tests) 2ms
+ ✓ tests/agentList.test.ts (5 tests) 9ms
+ ✓ tests/api.test.ts (3 tests) 2ms
+ ✓ tests/uploadFlow.test.ts (1 test) 19ms
+ ✓ tests/requestLog.test.ts (2 tests) 16ms
+ ✓ tests/useReviewPolling.test.tsx (3 tests) 11ms
+ ✓ tests/reviewMode.test.tsx (3 tests) 93ms
+ ✓ tests/metaDirectiveDisclosure.test.tsx (1 test) 112ms
+ ✓ tests/pageControls.test.tsx (26 tests) 2806ms
+     ✓ bounds pending meta polling and pauses auto-refresh after max attempts  1903ms
+
+ Test Files  10 passed (10)
+      Tests  47 passed (47)
+   Start at  22:06:27
+   Duration  3.36s (transform 550ms, setup 0ms, import 1.07s, tests 3.07s, environment 927ms)

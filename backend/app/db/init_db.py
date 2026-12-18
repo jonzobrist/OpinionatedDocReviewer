@@ -263,6 +263,8 @@ def _ensure_schema() -> None:
             "completed_at",
             "DATETIME",
         )
+        _ensure_column(connection, "review_jobs", "input_prefix_chars", "INTEGER")
+        _ensure_column(connection, "review_jobs", "status_message", "TEXT")
         _ensure_review_job_quality_telemetry_column(connection)
         _ensure_column(
             connection,
@@ -310,6 +312,7 @@ def _ensure_schema() -> None:
         _ensure_column(connection, "meta_comments", "assignee", "TEXT")
         _ensure_column(connection, "meta_comments", "due_at", "TEXT")
         _ensure_column(connection, "meta_comments", "rank_score", "REAL DEFAULT 0")
+        _ensure_column(connection, "meta_review_runs", "verdict_snapshot", "JSON")
         _ensure_column(connection, "meta_review_runs", "queued_at", "DATETIME")
         _ensure_column(connection, "meta_review_runs", "running_at", "DATETIME")
         _ensure_column(connection, "meta_review_runs", "completed_at", "DATETIME")
