@@ -705,27 +705,6 @@ function HomePageContent() {
     );
   }
 
-  async function handleRefreshCurrentComments() {
-    if (!selectedVersion) return;
-    const snapshot = await loadReviewJobsSnapshot(selectedVersion.id);
-    const activeReviewJobId = snapshot.selectedId;
-    const scoped = await loadComments(selectedVersion.id, false, activeReviewJobId);
-    if (activeReviewJobId && scoped.length === 0) {
-      const fallback = await loadComments(selectedVersion.id, false, null);
-      setStatusMessage(
-        fallback.length > 0
-          ? `Loaded ${fallback.length} comments from latest available run.`
-          : 'No comments available yet for this version.'
-      );
-      return;
-    }
-    setStatusMessage(
-      scoped.length > 0
-        ? `Refreshed ${scoped.length} comments.`
-        : 'No comments available yet for this run.'
-    );
-  }
-
   async function loadComments(
     versionId: number,
     markRecent: boolean,
@@ -902,7 +881,7 @@ function HomePageContent() {
     if (await redirectIfProviderMissing()) return;
     if (options?.requireConfirm ?? true) {
       const proceed = window.confirm(
-        'Start a new review run? Existing comments are preserved; this adds a new run.'
+        'Review the entire document with all currently enabled reviewers? Previous runs are preserved.'
       );
       if (!proceed) return;
     }
@@ -2936,7 +2915,9 @@ function HomePageContent() {
                   <button
                     className="ghost-button"
                     type="button"
-                    onClick={() => void handleRefreshCurrentComments()}
+                    disabled={isReviewStarting}
+                    title="Start a new full review with all enabled reviewers"
+                    onClick={() => void handleRunReview(selectedVersion.id)}
                   >
                     Refresh
                   </button>

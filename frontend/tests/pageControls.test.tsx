@@ -1015,23 +1015,21 @@ describe('page controls', () => {
     expect(await screen.findByText('Clarify the opening section to reduce ambiguity.')).toBeTruthy();
   });
 
-  it('refresh falls back to latest available comments when selected run is empty', async () => {
+  it('refresh confirms and requests a fresh full review without a previous reviewer filter', async () => {
     mockPathname = '/';
     mockSearchParams = new URLSearchParams('doc=101');
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValue(true);
     render(<HomePage />);
     const refresh = await screen.findByRole('button', { name: 'Refresh' });
+    const starts = () => vi.mocked(fetch).mock.calls.filter(([url, init]) =>
+      String(url).endsWith('/review-jobs') && init?.method === 'POST');
     fireEvent.click(refresh);
-    await screen.findByText(/Loaded 1 comments from latest available run\./i);
-
-    const calls = (global.fetch as unknown as ReturnType<typeof vi.fn>).mock.calls.map((args) =>
-      String(args[0])
-    );
-    expect(calls.some((url) => url.includes('/comments?document_version_id=401&review_job_id=501'))).toBe(true);
-    expect(
-      calls.some(
-        (url) => url.includes('/comments?document_version_id=401') && !url.includes('review_job_id=')
-      )
-    ).toBe(true);
+    await waitFor(() => expect(confirm).toHaveBeenCalledTimes(1));
+    expect(starts()).toHaveLength(0);
+    fireEvent.click(refresh);
+    await waitFor(() => expect(starts()).toHaveLength(1));
+    expect(JSON.parse(String(starts()[0][1]?.body))).toEqual({ document_version_id: 401, trigger: 'manual' });
+    confirm.mockRestore();
   });
 
   it('updates URL immediately after upload and restores uploaded context from URL', async () => {

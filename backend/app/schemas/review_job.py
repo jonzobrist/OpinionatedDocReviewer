@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_serializer
 
 from app.reviews.quality_telemetry import build_empty_review_quality_telemetry
 
@@ -44,5 +44,9 @@ class ReviewJobRead(BaseModel):
     )
     completed_at: datetime | None
     created_at: datetime
+
+    @field_serializer("input_prefix_chars")
+    def submitted_extent(self, value: int | None) -> int | None:
+        return value if self.status == "completed" else None
 
     model_config = ConfigDict(from_attributes=True)

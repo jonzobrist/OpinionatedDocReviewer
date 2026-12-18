@@ -959,7 +959,7 @@ def test_run_review_job_provider_failure_path_persists_deterministic_fallback_co
         db.close()
 
 
-def test_review_records_actual_prefix_and_warns_about_omitted_change(client, monkeypatch):
+def test_review_includes_final_change_with_all_current_reviewers(client, monkeypatch):
     from conftest import TestingSessionLocal
 
     monkeypatch.setattr("app.reviews.worker.SessionLocal", TestingSessionLocal)
@@ -971,10 +971,32 @@ def test_review_records_actual_prefix_and_warns_about_omitted_change(client, mon
         version, job = _seed_review_context(db, tenant)
         version.content = "# Overview\n" + "word " * 2500 + "\n# Exceptions\nContractors may apply."
         db.commit()
-        prompts = []
-        monkeypatch.setattr("app.reviews.worker.generate_completion", lambda prompt: prompts.append(prompt) or "[]")
+        monkeypatch.setattr("app.reviews.worker.generate_completion", lambda _: "[]")
         run_review_job(job.id, tenant)
-        db.refresh(job)
-        assert prompts and all("Contractors may apply" not in prompt for prompt in prompts)
-        assert job.input_prefix_chars == 12000
-        assert "Incomplete coverage" in job.status_message
+        disabled = db.query(models.Persona).filter_by(tenant_id=tenant).first()
+        disabled.is_active = False
+        db.commit()
+        added = _create_persona(db, tenant, name="New reader", sort_order=200)
+        current = {p.id for p in db.query(models.Persona).filter_by(tenant_id=tenant, is_active=True)}
+        assert added.id in current and disabled.id not in current
+        refresh = models.ReviewJob(tenant_id=tenant, document_version_id=version.id, trigger="manual")
+        db.add(refresh)
+        db.commit()
+        seen = set()
+
+        def review(spec, passage):
+            assert len(passage) <= 12000
+            if "Contractors may apply" in passage:
+                seen.add(spec["id"])
+                return ['Check "Contractors may apply" for changed obligation.']
+            return []
+
+        monkeypatch.setattr("app.reviews.worker.generate_comments_for_spec", review)
+        run_review_job(refresh.id, tenant)
+        db.refresh(refresh)
+        assert seen == current
+        assert refresh.status == "completed"
+        assert refresh.input_prefix_chars == len(version.content)
+        rows = db.query(models.Comment).filter_by(review_job_id=refresh.id).all()
+        assert len(rows) == len(current)
+        assert all(row.start_offset == version.content.index("Contractors") for row in rows)

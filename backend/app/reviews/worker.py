@@ -6,6 +6,7 @@ from app.core.config import Settings, settings
 from app.db import models
 from app.db.init_db import seed_default_personas
 from app.db.session import SessionLocal
+from dataclasses import replace
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -19,12 +20,11 @@ from app.reviews.parsing import (
     parse_review_output,
     persist_comment_payloads,
 )
-from app.reviews.coverage import coverage_warning
+from app.reviews.coverage import coverage_warning, review_ranges
 from app.reviews.prompt_builder import (
     build_persona_execution_spec,
     build_persona_execution_specs,
     build_review_prompt,
-    trim_prompt_content,
 )
 from app.reviews.quality_telemetry import (
     build_review_quality_telemetry_from_entries,
@@ -195,7 +195,7 @@ def run_review_job(review_job_id: int, tenant_id: str) -> None:
             return
 
         personas = _list_active_personas_for_execution(db, tenant_id)
-        if not personas:
+        if not personas and not db.query(models.Persona.id).filter_by(tenant_id=tenant_id).first():
             seed_default_personas(tenant_id=tenant_id, db=db)
             personas = _list_active_personas_for_execution(db, tenant_id)
 
@@ -204,15 +204,14 @@ def run_review_job(review_job_id: int, tenant_id: str) -> None:
         results: list[dict] = []
         telemetry_entries: list[tuple[int | None, dict | None, dict | None]] = []
         max_workers = max(1, min(len(persona_specs), 6))
-        review_input = trim_content(version.content)
-        job.input_prefix_chars = len(review_input) if persona_specs else None
+        job.input_prefix_chars = len(version.content) if persona_specs else None
         pending = persona_specs
         failures = 0
         retried = False
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             for attempt in range(1, MAX_REVIEW_ATTEMPTS + 1):
                 futures = {
-                    executor.submit(generate_comments_for_spec, spec, review_input): spec
+                    executor.submit(_review_document, spec, version.content): spec
                     for spec in pending
                 }
                 pending = []
@@ -220,7 +219,7 @@ def run_review_job(review_job_id: int, tenant_id: str) -> None:
                     spec = futures[future]
                     failure_message = None
                     try:
-                        comments = _normalize_parsed_comments(future.result(), spec.get("output_requirements"))
+                        comments = future.result()
                     except Exception as exc:
                         retryable, reason = review_error(exc)
                         logger.warning("review_attempt_failed job=%s persona=%s attempt=%s reason=%s",
@@ -322,7 +321,7 @@ def run_review_job(review_job_id: int, tenant_id: str) -> None:
 
 
 def generate_comments(persona: models.Persona, content: str) -> list[ParsedComment]:
-    return generate_comments_for_spec(build_persona_execution_spec(persona), trim_content(content))
+    return _review_document(build_persona_execution_spec(persona), content)
 
 
 def generate_comments_for_spec(persona: dict, content: str) -> list[ParsedComment]:
@@ -387,8 +386,14 @@ def build_prompt(
     )
 
 
-def trim_content(content: str) -> str:
-    return trim_prompt_content(content, settings.OPENAI_MAX_INPUT_CHARS)
+def _review_document(spec: dict, content: str) -> list[ParsedComment]:
+    # Publish only after every passage succeeds, including on manual retries.
+    comments = []
+    for start, end in review_ranges(content, settings.OPENAI_MAX_INPUT_CHARS):
+        entries = generate_comments_for_spec(spec, content[start:end])
+        for entry in _normalize_parsed_comments(entries, spec.get("output_requirements")):
+            comments.append(replace(entry, source_start=start, source_end=end))
+    return comments
 
 
 def _normalize_output_metadata(
@@ -416,6 +421,8 @@ def _normalize_parsed_comments(raw_comments: list[ParsedComment] | list[str], ou
             normalized.append(
                 ParsedComment(
                     text=entry.text,
+                    source_start=entry.source_start,
+                    source_end=entry.source_end,
                     output_metadata=_normalize_output_metadata(
                         entry.output_metadata,
                         requirements,
@@ -532,12 +539,9 @@ def retry_failed_persona_in_job(
         db.commit()
         previous_status = terminal_status
         spec = build_persona_execution_spec(persona)
-        review_input = trim_content(version.content)
         for attempt in range(1, MAX_REVIEW_ATTEMPTS + 1):
             try:
-                comments = _normalize_parsed_comments(
-                    generate_comments_for_spec(spec, review_input), spec.get("output_requirements")
-                )
+                comments = _review_document(spec, version.content)
                 succeeded = True
                 break
             except Exception as exc:
@@ -552,7 +556,7 @@ def retry_failed_persona_in_job(
                 break
 
         if succeeded and job.input_prefix_chars is not None:
-            job.input_prefix_chars = min(job.input_prefix_chars, len(review_input))
+            job.input_prefix_chars = min(job.input_prefix_chars, len(version.content))
         failed_rows.delete(synchronize_session=False)
         persist_comments(
             db,

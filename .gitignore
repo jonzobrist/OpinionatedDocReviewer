@@ -37,4 +37,4 @@ agents_local/
 .clawpatch/*
 node_modules/
 package-lock.json
-
+frontend/tsconfig.tsbuildinfo

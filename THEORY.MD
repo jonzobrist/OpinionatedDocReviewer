@@ -18,7 +18,7 @@ For example, changing “must report” to “should report” weakens an obliga
 
 ## Current direction
 
-Version history, persona contracts, anchored comments and saved synthesis provide the starting point. The current worker reviews one version and may send only its opening text. The [active roadmap](docs/plans/roadmap.md) sequences coverage, evaluation, comparison and human decisions. The [November assessment](docs/plans/2026-11-07-project-review.md) records the earlier baseline. The broader-product direction and focused private beta remain in scope. Shared use requires verified authorization and operational safeguards.
+Version history, persona contracts, anchored comments and saved synthesis provide the starting point. The worker reviews one version in bounded passages. A complete run establishes input submission, while cross-passage interpretation and comparison against an accepted baseline still need validation. The [active roadmap](docs/plans/roadmap.md) sequences coverage, evaluation, comparison and human decisions. The [November assessment](docs/plans/2026-11-07-project-review.md) records the earlier baseline. The broader-product direction and focused private beta remain in scope. Shared use requires verified authorization and operational safeguards.
 
 ## Open questions
 

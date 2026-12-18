@@ -9,7 +9,8 @@ OpinionatedDocReviewer is a document review application that runs multiple AI pe
 - Runs persona reviews and streams comments into the live feed.
 - Highlights commented sections and links them visually to feed comments.
 - Saves review runs by document version.
-- Supports manual re-review as an explicit override action.
+- Refresh and Re-run Review start a new generation with every currently enabled reviewer after confirmation. Prior runs remain available.
+- Each reviewer receives the full version in bounded passages. Long documents can require multiple provider calls per reviewer. A failed passage fails that reviewer, and retrying reviews all their passages again.
 
 ## Stack
 

@@ -6,7 +6,7 @@
 
 The worker now records the length of the common input prefix on each job. Successful retries can reduce that shared extent. A completed job means the reviewers finished. If input was shortened, the status message gives the character boundary. Summaries suppress clean sections and unconditional clean verdicts for shortened or unknown coverage, including legacy and imported results without local evidence. Reopening uses the stored extent even after configuration changes.
 
-Next, partition long inputs at section boundaries with context overlap. Persist submitted, failed and inconclusive ranges per reviewer, map findings to original offsets, and retry missing ranges. Include deletions on the baseline side. Verify every changed passage is accounted for, with no gaps hidden by overlapping chunks. Test the final section, split sentences, moved text, retry and export/import. Until then, manually inspect omitted text.
+New runs split long inputs at paragraph, line or sentence boundaries where possible. Hard splits overlap, and findings map back to document offsets. Each reviewer publishes only after all passages succeed. Retries currently repeat the entire reviewer. Next, persist submitted, failed and inconclusive ranges per reviewer and retry missing ranges. Include deletions on the baseline side. Verify every changed passage is accounted for, with no gaps hidden by overlapping chunks. Test the final section, split sentences, moved text, retry and export/import. Until then, manually inspect omitted text.
 
 ## 2. Establish the benchmark · in progress
 
