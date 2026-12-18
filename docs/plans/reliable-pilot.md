@@ -1,5 +1,8 @@
 # Reliable pilot execution plan
 
+> **2026-12-18** · The [current roadmap](roadmap.md) supersedes the sequencing below. Retain this record for the original scope, implementation receipts and outstanding deployment checks.
+
+
 Date: 2026-11-07
 Status: active; implementation in small, tested commits.
 
@@ -139,3 +142,20 @@ scope/failure semantics and stable persisted verdicts; #49 and dependency PR
 reconciliation remain open. API write access is intentionally narrower: existing
 non-admin persona-management clients now receive 403; built-in flag changes return
 422 and protected deletion returns 409.
+
+### Saved verdicts
+
+New synthesis runs save the verdict, rationale, blockers and whether the model or
+fallback rules produced them. Reopening a review or reusing its synthesis reads
+that result without inference. Forced synthesis creates a fresh run. Older runs
+without a saved verdict use deterministic rules over their stored directives.
+Review bundles carry verdict fields across export and import, while attention
+points resolve against the imported comment IDs. Review coverage and partial
+reviewer failures remain open in step 3.
+
+### Reviewer failure handling
+
+Runs now expose automatic retry progress and distinguish partial success from
+failure. Retry limits apply per reviewer. Failed reviewers can be retried from
+their error cards, and incomplete runs with errors cannot generate a fresh verdict.
+Input truncation and reviewed text coverage remain open.

@@ -17,8 +17,8 @@ from app.api.meta_reviews import (
     _clean_sections_for_comments,
     _clean_statement,
     _location_label,
-    _verdict_for_comments,
 )
+from app.reviews.verdict import _verdict_for_comments
 
 
 @dataclass

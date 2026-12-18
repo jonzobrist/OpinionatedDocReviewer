@@ -2,13 +2,13 @@ from __future__ import annotations
 
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
+from app.core.config import Settings, settings
 from app.db import models
 from app.db.init_db import seed_default_personas
 from app.db.session import SessionLocal
 import logging
 import time
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from app.reviews.meta_reviewer import ensure_meta_review_run
 from app.reviews.parsing import (
     ParsedComment,
@@ -19,6 +19,7 @@ from app.reviews.parsing import (
     parse_review_output,
     persist_comment_payloads,
 )
+from app.reviews.coverage import coverage_warning
 from app.reviews.prompt_builder import (
     build_persona_execution_spec,
     build_persona_execution_specs,
@@ -32,10 +33,10 @@ from app.reviews.quality_telemetry import (
 from app.reviews.git_repo import ensure_repo
 from app.reviews.review_storage import write_review_and_commit
 from datetime import datetime, timezone
-from app.reviews.llm_provider import generate_completion, get_provider_name
+from app.reviews.llm_provider import generate_review_completion as generate_completion, get_provider_name, review_error
 
-REVIEW_TIMEOUT_RETRIES = 3
-REVIEW_TIMEOUT_BACKOFF_SECONDS = [1, 2, 4]
+REVIEW_BACKOFF_SECONDS = (1, 2)
+MAX_REVIEW_ATTEMPTS = len(REVIEW_BACKOFF_SECONDS) + 1
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +124,15 @@ def _auto_trigger_meta_synthesis(
     )
 
 
+def run_queued_review_job(review_job_id: int, tenant_id: str) -> None:
+    # A long-lived worker shares the settings file, not the API process's memory.
+    current = Settings()
+    for name in Settings.model_fields:
+        if name == "LLM_PROVIDER" or name.startswith(("OPENAI_", "BEDROCK_", "ANTHROPIC_", "XAI_", "DEEPSEEK_", "ZAI_")):
+            setattr(settings, name, getattr(current, name))
+    run_review_job(review_job_id, tenant_id)
+
+
 def run_review_job(review_job_id: int, tenant_id: str) -> None:
     db = SessionLocal()
     try:
@@ -137,8 +147,12 @@ def run_review_job(review_job_id: int, tenant_id: str) -> None:
         if not job:
             return
 
-        job.status = "running"
+        claimed = db.query(models.ReviewJob).filter_by(
+            id=review_job_id, tenant_id=tenant_id, status="queued"
+        ).update({"status": "running"}, synchronize_session=False)
         db.commit()
+        if not claimed:
+            return
 
         version = (
             db.query(models.DocumentVersion)
@@ -150,6 +164,8 @@ def run_review_job(review_job_id: int, tenant_id: str) -> None:
         )
         if not version:
             job.status = "failed"
+            job.status_message = "Document unavailable for review."
+            job.completed_at = datetime.now(timezone.utc)
             db.commit()
             return
 
@@ -173,6 +189,8 @@ def run_review_job(review_job_id: int, tenant_id: str) -> None:
                 version.document_id,
             )
             job.status = "failed"
+            job.status_message = "Document unavailable for review."
+            job.completed_at = datetime.now(timezone.utc)
             db.commit()
             return
 
@@ -186,95 +204,77 @@ def run_review_job(review_job_id: int, tenant_id: str) -> None:
         results: list[dict] = []
         telemetry_entries: list[tuple[int | None, dict | None, dict | None]] = []
         max_workers = max(1, min(len(persona_specs), 6))
+        review_input = trim_content(version.content)
+        job.input_prefix_chars = len(review_input) if persona_specs else None
+        pending = persona_specs
+        failures = 0
+        retried = False
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            future_map = {}
-            for spec in persona_specs:
-                print(f"[review] Persona {spec['id']} starting", flush=True)
-                future = executor.submit(generate_comments_for_spec, spec, version.content)
-                future_map[future] = spec
+            for attempt in range(1, MAX_REVIEW_ATTEMPTS + 1):
+                futures = {
+                    executor.submit(generate_comments_for_spec, spec, review_input): spec
+                    for spec in pending
+                }
+                pending = []
+                for future in as_completed(futures):
+                    spec = futures[future]
+                    failure_message = None
+                    try:
+                        comments = _normalize_parsed_comments(future.result(), spec.get("output_requirements"))
+                    except Exception as exc:
+                        retryable, reason = review_error(exc)
+                        logger.warning("review_attempt_failed job=%s persona=%s attempt=%s reason=%s",
+                                       review_job_id, spec["id"], attempt, reason)
+                        if retryable and attempt < MAX_REVIEW_ATTEMPTS:
+                            pending.append(spec)
+                            retried = True
+                            continue
+                        failures += 1
+                        failure_message = f"{reason} ({attempt} of {MAX_REVIEW_ATTEMPTS} attempts used)."
+                        comments = [_failure_comment(failure_message, spec)]
 
-            for future in as_completed(future_map):
-                spec = future_map[future]
-                try:
-                    comments = _normalize_parsed_comments(future.result(), spec.get("output_requirements"))
-                    comment_texts = [entry.text for entry in comments]
-                    persist_comments(
-                        db,
-                        tenant_id,
-                        version.id,
-                        spec["id"],
-                        review_job_id,
-                        comments,
-                        version.content,
+                    persist_comments(db, tenant_id, version.id, spec["id"], review_job_id, comments, version.content)
+                    telemetry_entries.extend(
+                        (spec["id"], entry.output_metadata, spec.get("output_requirements"))
+                        for entry in comments
                     )
-                    for entry in comments:
-                        telemetry_entries.append(
-                            (
-                                spec["id"],
-                                entry.output_metadata,
-                                spec.get("output_requirements"),
-                            )
-                        )
-                    results.append(
-                        {
-                            "persona_id": spec["id"],
-                            "persona_name": spec["name"],
-                            "comments": comment_texts,
-                            "output_metadata": [entry.output_metadata for entry in comments],
-                        }
-                    )
-                    print(
-                        f"[review] Persona {spec['id']} completed ({len(comment_texts)} comments)",
-                        flush=True,
-                    )
-                except Exception as exc:
-                    print(f"[review] Persona {spec['id']} failed: {exc}", flush=True)
-                    failure = ParsedComment(
-                        text=f"Review failed: {exc}",
-                        output_metadata={
-                            "requirements": normalize_output_requirements(spec.get("output_requirements")),
-                            "violations": [VIOLATION_REVIEW_FAILED],
-                            "used_fallback": True,
-                            "truncated": False,
-                        },
-                    )
-                    persist_comments(
-                        db,
-                        tenant_id,
-                        version.id,
-                        spec["id"],
-                        review_job_id,
-                        [failure],
-                        version.content,
-                    )
-                    telemetry_entries.append(
-                        (
-                            spec["id"],
-                            failure.output_metadata,
-                            spec.get("output_requirements"),
-                        )
-                    )
-                    results.append(
-                        {
-                            "persona_id": spec["id"],
-                            "persona_name": spec["name"],
-                            "comments": [f"Review failed: {exc}"],
-                            "output_metadata": [failure.output_metadata],
-                            "error": str(exc),
-                        }
-                    )
+                    result = {
+                        "persona_id": spec["id"],
+                        "persona_name": spec["name"],
+                        "comments": [entry.text for entry in comments],
+                        "output_metadata": [entry.output_metadata for entry in comments],
+                    }
+                    if failure_message:
+                        result["error"] = failure_message
+                    results.append(result)
+
+                if not pending:
+                    break
+                job.status = "retrying"
+                job.status_message = (
+                    f"Retrying {len(pending)} reviewer(s) after a temporary provider error. "
+                    f"Attempt {attempt + 1} of {MAX_REVIEW_ATTEMPTS}."
+                )
+                db.commit()
+                time.sleep(REVIEW_BACKOFF_SECONDS[attempt - 1])
 
         job.quality_telemetry = build_review_quality_telemetry_from_entries(telemetry_entries)
-        job.status = "completed"
+        if not persona_specs:
+            job.status, job.status_message = "failed", "No active reviewers were available."
+        elif failures:
+            job.status = "failed" if failures == len(persona_specs) else "partial"
+            first_error = next(result for result in results if "error" in result)
+            job.status_message = (f"{failures} of {len(persona_specs)} reviewers failed. "
+                                  f"{first_error['persona_name']}: {first_error['error']}")
+        else:
+            job.status = "completed"
+            job.status_message = "Review completed after automatic retries." if retried else None
+            job.status_message = coverage_warning(job.input_prefix_chars, len(version.content)) or job.status_message
         job.completed_at = datetime.now(timezone.utc)
         db.commit()
 
-        _auto_trigger_meta_synthesis(
-            db=db,
-            tenant_id=tenant_id,
-            review_job_id=review_job_id,
-            document_version_id=version.id,
-        )
+        if job.status == "completed":
+            _auto_trigger_meta_synthesis(db, tenant_id, review_job_id, version.id)
 
         if settings.DOC_REPO_ENABLED:
             try:
@@ -295,6 +295,7 @@ def run_review_job(review_job_id: int, tenant_id: str) -> None:
             except Exception as exc:
                 print(f"[review] Failed to write review artifact: {exc}", flush=True)
     except Exception:
+        db.rollback()
         try:
             job = (
                 db.query(models.ReviewJob)
@@ -310,6 +311,7 @@ def run_review_job(review_job_id: int, tenant_id: str) -> None:
                     tenant_id,
                     review_job_id,
                 )
+                job.status_message = "The review worker stopped before completing the review."
                 job.status = "failed"
                 job.completed_at = datetime.now(timezone.utc)
                 db.commit()
@@ -320,7 +322,7 @@ def run_review_job(review_job_id: int, tenant_id: str) -> None:
 
 
 def generate_comments(persona: models.Persona, content: str) -> list[ParsedComment]:
-    return generate_comments_for_spec(build_persona_execution_spec(persona), content)
+    return generate_comments_for_spec(build_persona_execution_spec(persona), trim_content(content))
 
 
 def generate_comments_for_spec(persona: dict, content: str) -> list[ParsedComment]:
@@ -330,7 +332,7 @@ def generate_comments_for_spec(persona: dict, content: str) -> list[ParsedCommen
         persona.get("system_prompt"),
         persona.get("focus_areas"),
         persona.get("tone"),
-        trim_content(content),
+        content,
         persona.get("reference_notes"),
         persona.get("output_requirements"),
         persona.get("examples"),
@@ -341,7 +343,7 @@ def generate_comments_for_spec(persona: dict, content: str) -> list[ParsedCommen
         flush=True,
     )
 
-    text = _generate_with_timeout_retry(prompt)
+    text = generate_completion(prompt)
     print(
         f"[review] {get_provider_name()} call took {time.time() - start:.2f}s",
         flush=True,
@@ -349,28 +351,16 @@ def generate_comments_for_spec(persona: dict, content: str) -> list[ParsedCommen
     return parse_review_output(text, persona.get("output_requirements"))
 
 
-def _generate_with_timeout_retry(prompt: str) -> str:
-    last_error: Exception | None = None
-    for attempt in range(1, REVIEW_TIMEOUT_RETRIES + 1):
-        executor = ThreadPoolExecutor(max_workers=1)
-        future = executor.submit(generate_completion, prompt)
-        try:
-            return future.result(timeout=settings.OPENAI_TIMEOUT_SECONDS)
-        except FutureTimeout as exc:
-            future.cancel()
-            last_error = TimeoutError(f"{get_provider_name()} request timed out")
-            if attempt < REVIEW_TIMEOUT_RETRIES:
-                time.sleep(REVIEW_TIMEOUT_BACKOFF_SECONDS[min(attempt - 1, len(REVIEW_TIMEOUT_BACKOFF_SECONDS) - 1)])
-        except Exception as exc:
-            message = str(exc).lower()
-            last_error = exc
-            if "timeout" in message and attempt < REVIEW_TIMEOUT_RETRIES:
-                time.sleep(REVIEW_TIMEOUT_BACKOFF_SECONDS[min(attempt - 1, len(REVIEW_TIMEOUT_BACKOFF_SECONDS) - 1)])
-            else:
-                raise
-        finally:
-            executor.shutdown(wait=False, cancel_futures=True)
-    raise TimeoutError(f"{get_provider_name()} request timed out after {REVIEW_TIMEOUT_RETRIES} attempts") from last_error
+def _failure_comment(message: str, spec: dict) -> ParsedComment:
+    return ParsedComment(
+        text=f"Review failed: {message}",
+        output_metadata={
+            "requirements": normalize_output_requirements(spec.get("output_requirements")),
+            "violations": [VIOLATION_REVIEW_FAILED],
+            "used_fallback": True,
+            "truncated": False,
+        },
+    )
 
 
 def build_prompt(
@@ -455,6 +445,8 @@ def persist_comments(
     review_job_id: int,
     comments: list[ParsedComment],
     content: str,
+    *,
+    commit: bool = True,
 ) -> None:
     for comment, excerpt, start, end, output_metadata in persist_comment_payloads(comments, content):
         db.add(
@@ -470,15 +462,23 @@ def persist_comments(
                 output_metadata=output_metadata or {},
             )
         )
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
+
+
+class RetryConflict(ValueError):
+    pass
 
 
 def retry_failed_persona_in_job(
     review_job_id: int,
     tenant_id: str,
     persona_id: int,
-) -> int:
+) -> int | None:
     db = SessionLocal()
+    previous_status = None
     try:
         job = (
             db.query(models.ReviewJob)
@@ -489,7 +489,7 @@ def retry_failed_persona_in_job(
             .first()
         )
         if not job:
-            return 0
+            return None
         version = (
             db.query(models.DocumentVersion)
             .filter(
@@ -499,7 +499,7 @@ def retry_failed_persona_in_job(
             .first()
         )
         if not version:
-            return 0
+            return None
         persona = (
             db.query(models.Persona)
             .filter(
@@ -509,41 +509,51 @@ def retry_failed_persona_in_job(
             .first()
         )
         if not persona:
-            return 0
+            return None
 
-        db.query(models.Comment).filter(
+        failed_rows = db.query(models.Comment).filter(
             models.Comment.tenant_id == tenant_id,
             models.Comment.review_job_id == review_job_id,
             models.Comment.persona_id == persona_id,
             models.Comment.text.like("Review failed:%"),
-        ).delete(synchronize_session=False)
+        )
+        terminal_status = job.status
+        if terminal_status not in {"completed", "partial", "failed"}:
+            raise RetryConflict("Wait for the current review attempt to finish.")
+        claimed = db.query(models.ReviewJob).filter(
+            models.ReviewJob.id == job.id,
+            models.ReviewJob.tenant_id == tenant_id,
+            models.ReviewJob.status == terminal_status,
+            failed_rows.exists(),
+        ).update({"status": "retrying", "status_message": f"Retrying {persona.name}. Attempt 1 of {MAX_REVIEW_ATTEMPTS}."},
+                 synchronize_session=False)
+        if not claimed:
+            raise RetryConflict("This reviewer has no pending failure or a retry is already running.")
         db.commit()
-
+        previous_status = terminal_status
         spec = build_persona_execution_spec(persona)
-        try:
-            comments = _normalize_parsed_comments(
-                generate_comments_for_spec(spec, version.content),
-                spec.get("output_requirements"),
-            )
-        except Exception as exc:
-            logger.exception(
-                "retry_persona_generation_failed review_job_id=%s persona_id=%s tenant_id=%s",
-                review_job_id,
-                persona_id,
-                tenant_id,
-            )
-            comments = [
-                ParsedComment(
-                    text=f"Review failed: {exc}",
-                    output_metadata={
-                        "requirements": normalize_output_requirements(spec.get("output_requirements")),
-                        "violations": [VIOLATION_REVIEW_FAILED],
-                        "used_fallback": True,
-                        "truncated": False,
-                    },
+        review_input = trim_content(version.content)
+        for attempt in range(1, MAX_REVIEW_ATTEMPTS + 1):
+            try:
+                comments = _normalize_parsed_comments(
+                    generate_comments_for_spec(spec, review_input), spec.get("output_requirements")
                 )
-            ]
+                succeeded = True
+                break
+            except Exception as exc:
+                retryable, reason = review_error(exc)
+                if retryable and attempt < MAX_REVIEW_ATTEMPTS:
+                    job.status_message = f"Retrying {persona.name}. Attempt {attempt + 1} of {MAX_REVIEW_ATTEMPTS}."
+                    db.commit()
+                    time.sleep(REVIEW_BACKOFF_SECONDS[attempt - 1])
+                    continue
+                comments = [_failure_comment(f"{reason} ({attempt} of {MAX_REVIEW_ATTEMPTS} attempts used).", spec)]
+                succeeded = False
+                break
 
+        if succeeded and job.input_prefix_chars is not None:
+            job.input_prefix_chars = min(job.input_prefix_chars, len(review_input))
+        failed_rows.delete(synchronize_session=False)
         persist_comments(
             db,
             tenant_id,
@@ -552,6 +562,7 @@ def retry_failed_persona_in_job(
             review_job_id,
             comments,
             version.content,
+            commit=False,
         )
 
         job.quality_telemetry = _compute_review_job_quality_telemetry(
@@ -559,7 +570,24 @@ def retry_failed_persona_in_job(
             tenant_id,
             review_job_id,
         )
+        remaining = job.quality_telemetry["violation_count_by_type"].get(VIOLATION_REVIEW_FAILED, 0)
+        if not remaining:
+            job.status = "completed"
+            job.status_message = "Review completed after a reviewer retry."
+            job.status_message = coverage_warning(job.input_prefix_chars, len(version.content)) or job.status_message
+        else:
+            job.status = "partial" if succeeded or previous_status in {"completed", "partial"} else "failed"
+            job.status_message = f"{remaining} reviewer(s) failed. See individual reviewer errors."
+        job.completed_at = datetime.now(timezone.utc)
         db.commit()
+        previous_status = None
+        if job.status == "completed":
+            _auto_trigger_meta_synthesis(db, tenant_id, review_job_id, version.id)
         return len(comments)
     finally:
+        if previous_status is not None:
+            db.rollback()
+            job.status = previous_status
+            job.status_message = "Reviewer retry interrupted. Retry again."
+            db.commit()
         db.close()

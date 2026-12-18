@@ -4,6 +4,8 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.schemas.meta_review import MetaReviewVerdict
+
 
 class BundleDocument(BaseModel):
     title: str = Field(min_length=1, max_length=300)
@@ -15,6 +17,7 @@ class BundleVersion(BaseModel):
 
 
 class BundleReviewJob(BaseModel):
+    status_message: str | None = None
     status: str = "completed"
     trigger: str = "import"
     provider: str = "import"
@@ -90,7 +93,10 @@ class BundleMetaAttentionPoint(BaseModel):
 
 
 class BundleMetaSummary(BaseModel):
-    verdict: str
+    verdict: MetaReviewVerdict
+    bottom_line: str | None = None
+    top_blockers: list[str] = Field(default_factory=list)
+    synthesized_by_llm: bool | None = None
     attention_points: list[BundleMetaAttentionPoint] = Field(default_factory=list)
     clean_sections: list[str] = Field(default_factory=list)
     clean_statement: str

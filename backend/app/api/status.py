@@ -25,6 +25,11 @@ def status() -> dict:
     return {
         "redis": {"ok": redis_ok, "error": redis_error},
         "llm": llm,
+        "auth": {
+            "mode": settings.AUTH_MODE,
+            "oidc_issuer_missing": settings.AUTH_MODE.strip().lower() == "oidc"
+            and not (settings.OIDC_ISSUER_URL or "").strip(),
+        },
         "openai": {"ok": openai_ok},
         "review_queue": settings.REVIEW_QUEUE_NAME,
         "doc_repo_enabled": settings.DOC_REPO_ENABLED,

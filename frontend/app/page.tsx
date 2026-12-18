@@ -580,12 +580,20 @@ function HomePageContent() {
     }
   }
 
+  useEffect(() => {
+    if (normalizedPath === '/' && systemStatus?.llm?.setup_required) {
+      router.replace('/system?setup=provider');
+    }
+  }, [normalizedPath, systemStatus?.llm?.setup_required, router]);
+
   async function loadSystemStatus() {
     try {
       const status = await apiFetch<SystemStatus>('/status');
       setSystemStatus(status);
+      return status;
     } catch {
       setSystemStatus(null);
+      return null;
     }
   }
 
@@ -664,7 +672,7 @@ function HomePageContent() {
         nextSelected = latestGeneration?.id ?? null;
         setSelectedReviewJobId(nextSelected);
       }
-      const running = jobs.some((job) => job.status === 'queued' || job.status === 'running');
+      const running = jobs.some((job) => isMetaSynthesisPendingStatus(job.status));
       if (!running) {
         setIsReviewStarting(false);
       }
@@ -882,7 +890,16 @@ function HomePageContent() {
     }
   }
 
+  async function redirectIfProviderMissing() {
+    const status = systemStatus ?? await loadSystemStatus();
+    if (!status?.llm?.setup_required) return false;
+    if (normalizedPath === '/') router.replace('/system?setup=provider');
+    else setErrorMessage('Configure an LLM provider in System before starting a review.');
+    return true;
+  }
+
   async function handleRunReview(versionId: number, options?: { requireConfirm?: boolean }) {
+    if (await redirectIfProviderMissing()) return;
     if (options?.requireConfirm ?? true) {
       const proceed = window.confirm(
         'Start a new review run? Existing comments are preserved; this adds a new run.'
@@ -898,7 +915,7 @@ function HomePageContent() {
       });
       setReviewJobs((prev) => [...prev.filter((item) => item.id !== job.id), job]);
       setSelectedReviewJobId(job.id);
-      setStatusMessage('Review started. Comments will arrive shortly.');
+      setStatusMessage(job.status_message ?? (job.status === 'completed' ? 'Review completed.' : 'Review started. Comments will arrive shortly.'));
       await loadComments(versionId, false, job.id);
       await loadReviewJobsSnapshot(versionId);
       void refreshAll();
@@ -1019,6 +1036,7 @@ function HomePageContent() {
       setStatusMessage('Select documents with at least one version to re-run review.');
       return;
     }
+    if (await redirectIfProviderMissing()) return;
     const confirmed = window.confirm(`Queue re-review for ${targets.length} selected document(s)?`);
     if (!confirmed) return;
     setErrorMessage(null);
@@ -1054,6 +1072,7 @@ function HomePageContent() {
 
   async function handleUploadFiles(files: FileList | File[]) {
     if (!files || files.length === 0) return;
+    if (await redirectIfProviderMissing()) return;
     setIsUploading(true);
     setErrorMessage(null);
     const fileArray = Array.from(files);
@@ -2167,6 +2186,7 @@ function HomePageContent() {
     const docId = Number(docRaw);
     if (!Number.isFinite(docId) || docId <= 0) return;
     const runRequested = routeParams.get('run') === '1';
+    if (runRequested && (!systemStatus || systemStatus.llm?.setup_required)) return;
     const intentKey = `${docId}:${runRequested ? 'run' : 'open'}`;
     if (handledRouteIntentRef.current === intentKey) return;
     handledRouteIntentRef.current = intentKey;
@@ -2180,7 +2200,7 @@ function HomePageContent() {
         router.replace(`/?doc=${docId}`);
       }
     })();
-  }, [normalizedPath, searchParamsKey]);
+  }, [normalizedPath, searchParamsKey, systemStatus]);
 
   function navigatePanel(path: '/library' | '/agents' | '/history' | '/system' | '/admin') {
     if (normalizedPath === path) {
@@ -2292,6 +2312,7 @@ function HomePageContent() {
       review_job: selectedReviewJob
         ? {
             status: selectedReviewJob.status,
+            status_message: selectedReviewJob.status_message,
             trigger: selectedReviewJob.trigger,
             provider: selectedReviewJob.provider,
             model: selectedReviewJob.model,
@@ -2309,22 +2330,7 @@ function HomePageContent() {
             model: runForBundle.model,
             error_message: runForBundle.error_message,
             created_at: runForBundle.created_at,
-            summary: runForBundle.summary
-              ? {
-                  verdict: runForBundle.summary.verdict,
-                  attention_points: runForBundle.summary.attention_points.map((point) => ({
-                    meta_comment_id: point.meta_comment_id,
-                    location: point.location,
-                    reason: point.reason,
-                    priority: point.priority,
-                    start_offset: point.start_offset,
-                    end_offset: point.end_offset,
-                    source_comment_ids: point.source_comment_ids
-                  })),
-                  clean_sections: runForBundle.summary.clean_sections,
-                  clean_statement: runForBundle.summary.clean_statement
-                }
-              : null,
+            summary: runForBundle.summary,
             comments: runForBundle.comments.map((metaComment) => ({
               content: metaComment.content,
               category: metaComment.category,
@@ -2937,9 +2943,16 @@ function HomePageContent() {
                 )}
               </div>
             </div>
+            {selectedReviewJob && (selectedReviewJob.status_message || ['failed', 'partial', 'retrying'].includes(selectedReviewJob.status)) && (
+              <div className={`meta-summary-panel review-status-${selectedReviewJob.status}`} role={selectedReviewJob.status === 'failed' ? 'alert' : 'status'}>
+                <strong>{{ failed: 'Review failed', partial: 'Review incomplete', retrying: 'Retry in progress' }[selectedReviewJob.status] ?? 'Review status'}</strong>
+                <div>{selectedReviewJob.status_message ?? 'See individual reviewer results for details.'}</div>
+              </div>
+            )}
             {commentViewMode === 'meta' &&
               !isMetaLoading &&
               metaViewState === 'ready' &&
+              !['failed', 'partial', 'retrying'].includes(selectedReviewJob?.status ?? '') &&
               metaSummary && (
                 <div className="meta-summary-panel">
                   <div className={`meta-verdict meta-verdict-${metaSummary.verdict}`}>
@@ -3100,14 +3113,17 @@ function HomePageContent() {
                     {isFailure && selectedReviewJobId && (
                       <button
                         className="ghost-button retry-button"
+                        disabled={isMetaSynthesisPendingStatus(selectedReviewJob?.status)}
                         type="button"
                         onClick={async (event) => {
                           event.stopPropagation();
                           try {
-                            await apiFetch(`/review-jobs/${selectedReviewJobId}/retry-persona/${comment.persona_id}`, {
+                            setStatusMessage('Retrying reviewer…');
+                            const result = await apiFetch<{ status: string }>(`/review-jobs/${selectedReviewJobId}/retry-persona/${comment.persona_id}`, {
                               method: 'POST'
                             });
-                            setStatusMessage('Retry queued for failed reviewer.');
+                            setStatusMessage(result.status === 'failed' ? 'Reviewer retry failed. See the reviewer error.' : 'Reviewer retry completed.');
+                            await loadReviewJobsSnapshot(selectedVersion.id);
                             await loadComments(selectedVersion.id, false, selectedReviewJobId);
                           } catch (error) {
                             setErrorMessage(normalizeError(error));
@@ -3921,6 +3937,7 @@ function isMetaSynthesisPendingStatus(status: string | null | undefined): boolea
   return (
     normalized === 'queued' ||
     normalized === 'running' ||
+    normalized === 'retrying' ||
     normalized === 'pending' ||
     normalized === 'in_progress' ||
     normalized === 'processing'

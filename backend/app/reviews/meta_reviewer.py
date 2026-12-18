@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
 
+from app.reviews.verdict import generate_verdict
 from app.core.config import settings
 from app.db import models
 from app.reviews.llm_provider import (
@@ -724,6 +725,14 @@ def _resolve_meta_review_input_context(
         models.Comment.document_version_id == document_version_id,
     )
     if effective_review_job_id is not None:
+        incomplete = db.query(models.ReviewJob.id).filter(
+            models.ReviewJob.id == effective_review_job_id,
+            models.ReviewJob.tenant_id == tenant_id,
+            models.ReviewJob.document_version_id == document_version_id,
+            models.ReviewJob.status.in_(["failed", "partial", "retrying"]),
+        ).first()
+        if incomplete:
+            raise ValueError("Review incomplete. Resolve the reviewer failures before synthesis.")
         query = query.filter(models.Comment.review_job_id == effective_review_job_id)
     comments = query.order_by(models.Comment.id.asc()).all()
 
@@ -741,6 +750,9 @@ def _resolve_meta_review_input_context(
             .all()
         )
 
+    if any("review_failed" in (comment.output_metadata or {}).get("violations", [])
+           or comment.text.startswith("Review failed:") for comment in comments):
+        raise ValueError("Review incomplete. Retry the failed reviewers before synthesis.")
     if not comments:
         raise ValueError("No reviewer comments available yet for meta synthesis.")
 
@@ -905,6 +917,8 @@ def ensure_meta_review_run(
                 order_index += 1
 
         deduped = dedupe_directives(candidates)[:MAX_META_ATTENTION_POINTS]
+
+        run.verdict_snapshot = generate_verdict(deduped, content)
 
         for candidate in deduped:
             meta_comment = models.MetaComment(

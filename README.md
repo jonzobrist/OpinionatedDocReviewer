@@ -313,24 +313,23 @@ Format and sharing conventions:
 
 ## LLM Provider Setup
 
-The app supports two review providers:
+In **System → LLM Provider**, select a provider, edit the prefilled model if needed,
+enter its credentials, and choose **Save Backend Settings**. The provider endpoint
+is selected automatically. Client Connection's API Base points to the ODR backend.
 
-- `openai`
-- `bedrock` (AWS Bedrock)
+| Provider (`LLM_PROVIDER`) | Default model | Credential setting |
+| --- | --- | --- |
+| OpenAI (`openai`) | `gpt-4o-mini` | `OPENAI_API_KEY` |
+| Amazon Bedrock (`bedrock`) | `us.amazon.nova-lite-v1:0` in `us-east-1` | AWS credential chain or Bedrock-specific keys |
+| Anthropic (`anthropic`) | `claude-haiku-4-5` | `ANTHROPIC_API_KEY` |
+| xAI (`xai`) | `grok-4.3` | `XAI_API_KEY` |
+| DeepSeek (`deepseek`) | `deepseek-flash` | `DEEPSEEK_API_KEY` |
+| Z.AI (`zai`) | `glm-5.3` | `ZAI_API_KEY` (standard API) |
 
-Set provider:
-
-```bash
-LLM_PROVIDER=openai
-# or
-LLM_PROVIDER=bedrock
-```
-
-After changes, restart:
-
-```bash
-./scripts/admin/restart.sh
-```
+For file-based configuration use `backend/config.toml` or `backend/.env`. Each
+direct provider uses its own `<PROVIDER>_MODEL` override. Bedrock uses
+`BEDROCK_MODEL_ID` and `BEDROCK_REGION`. Restart the API after editing files.
+Environment and dotenv values take precedence over saved settings at startup.
 
 ### OpenAI Configuration
 
@@ -362,7 +361,7 @@ Required:
 
 ```bash
 LLM_PROVIDER=bedrock
-BEDROCK_MODEL_ID=anthropic.claude-3-5-haiku-20241022-v1:0
+BEDROCK_MODEL_ID=us.amazon.nova-lite-v1:0
 BEDROCK_REGION=us-east-1
 ```
 

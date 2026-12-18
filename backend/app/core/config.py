@@ -1,4 +1,6 @@
+import json
 import os
+import tempfile
 from pathlib import Path
 import tomllib
 from typing import Any
@@ -32,8 +34,7 @@ def _toml_value(value: Any) -> str:
         return str(value)
     if value is None:
         return '""'
-    text = str(value).replace("\\", "\\\\").replace('"', '\\"')
-    return f'"{text}"'
+    return json.dumps(str(value), ensure_ascii=False)
 
 
 def save_config_values(values: dict[str, Any]) -> None:
@@ -43,7 +44,13 @@ def save_config_values(values: dict[str, Any]) -> None:
     path = Path(get_config_path())
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = [f"{key} = {_toml_value(existing[key])}" for key in sorted(existing.keys())]
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False, encoding="utf-8") as tmp:
+        try:
+            tmp.write("\n".join(lines) + "\n")
+            tmp.flush()
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
 
 
 def parse_csv(value: str | list[str] | None, default: list[str]) -> list[str]:
@@ -78,6 +85,14 @@ class Settings(BaseSettings):
     PORT: int = 8006
     REDIS_URL: str = "redis://localhost:6379/0"
     REVIEW_QUEUE_NAME: str = "review-jobs"
+    ANTHROPIC_MODEL: str = "claude-haiku-4-5"
+    ANTHROPIC_API_KEY: str | None = None
+    XAI_MODEL: str = "grok-4.3"
+    XAI_API_KEY: str | None = None
+    DEEPSEEK_MODEL: str = "deepseek-flash"
+    DEEPSEEK_API_KEY: str | None = None
+    ZAI_MODEL: str = "glm-5.3"
+    ZAI_API_KEY: str | None = None
     LLM_PROVIDER: str = "openai"
     OPENAI_API_KEY: str | None = None
     OPENAI_MODEL: str = "gpt-4o-mini"
@@ -87,7 +102,7 @@ class Settings(BaseSettings):
     COMMENT_MAX_CHARS: int = 4000
     OPENAI_TEMPERATURE: float = 0.2
     OPENAI_TIMEOUT_SECONDS: int = 30
-    BEDROCK_MODEL_ID: str = "anthropic.claude-3-5-haiku-20241022-v1:0"
+    BEDROCK_MODEL_ID: str = "us.amazon.nova-lite-v1:0"
     BEDROCK_REGION: str = "us-east-1"
     BEDROCK_AWS_ACCESS_KEY_ID: str | None = None
     BEDROCK_AWS_SECRET_ACCESS_KEY: str | None = None

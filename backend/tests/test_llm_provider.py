@@ -88,3 +88,51 @@ def test_generate_with_bedrock_wraps_client_errors(monkeypatch) -> None:
     with pytest.raises(llm_provider.LLMProviderError) as exc:
         llm_provider._generate_with_bedrock("prompt")
     assert "bedrock unavailable" in str(exc.value)
+
+
+@pytest.mark.parametrize(("status", "retryable"), [(403, False), (400, False), (408, True), (429, True), (503, True)])
+def test_review_error_classifies_wrapped_provider_status_without_leaking_body(status, retryable):
+    cause = RuntimeError("private provider response")
+    cause.status_code = status
+    error = llm_provider.LLMProviderError(str(cause))
+    error.__cause__ = cause
+    can_retry, message = llm_provider.review_error(error)
+    assert can_retry is retryable
+    assert "private" not in message
+
+
+def test_incomplete_bedrock_key_pair_requires_setup(monkeypatch):
+    monkeypatch.setattr(llm_provider.settings, "LLM_PROVIDER", "bedrock")
+    monkeypatch.setattr(llm_provider.settings, "BEDROCK_AWS_ACCESS_KEY_ID", None)
+    monkeypatch.setattr(llm_provider.settings, "BEDROCK_AWS_SECRET_ACCESS_KEY", "placeholder")
+    assert llm_provider.provider_health()["setup_required"] is True
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "xai", "deepseek", "zai"])
+def test_direct_provider_contract(provider, monkeypatch):
+    import httpx
+
+    monkeypatch.setattr(llm_provider.settings, "LLM_PROVIDER", provider)
+    monkeypatch.setattr(llm_provider.settings, f"{provider.upper()}_API_KEY", "")
+    assert llm_provider.provider_health()["setup_required"]
+    monkeypatch.setattr(llm_provider.settings, f"{provider.upper()}_API_KEY", "provider-specific")
+    monkeypatch.setattr(llm_provider.settings, f"{provider.upper()}_MODEL", "chosen-model")
+    assert llm_provider.provider_health()["model"] == "chosen-model"
+    assert llm_provider.provider_health()["ok"]
+
+    def post(url, *, headers, json, timeout):
+        assert url == llm_provider.PROVIDER_ENDPOINTS[provider]
+        assert json["model"] == "chosen-model"
+        assert json["messages"] == [{"role": "user", "content": "Review"}]
+        assert timeout > 0
+        if provider == "anthropic":
+            assert headers == {"x-api-key": "provider-specific", "anthropic-version": "2023-06-01"}
+            body = {"content": [{"type": "text", "text": "Feedback"}]}
+        else:
+            assert headers == {"Authorization": "Bearer provider-specific"}
+            body = {"choices": [{"message": {"content": "Feedback"}}]}
+        return httpx.Response(200, json=body, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(llm_provider.httpx, "post", post)
+    assert llm_provider.generate_review_completion("Review") == "Feedback"
+    assert llm_provider.generate_completion("Review") == "Feedback"

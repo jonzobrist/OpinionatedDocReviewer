@@ -274,6 +274,7 @@ def import_bundle(
             tenant_id=tenant_id,
             document_version_id=version.id,
             status=payload.review_job.status,
+            status_message=payload.review_job.status_message,
             trigger=payload.review_job.trigger,
             provider=payload.review_job.provider,
             model=payload.review_job.model,
@@ -402,7 +403,7 @@ def import_bundle(
             old_to_new_comment_ids[idx + 1] = created_comment.id
 
     meta_comments_imported = 0
-    if payload.meta_review_run and payload.meta_review_run.comments:
+    if payload.meta_review_run:
         run_data = dict(
             tenant_id=tenant_id,
             document_version_id=version.id,
@@ -415,6 +416,11 @@ def import_bundle(
             error_code=payload.meta_review_run.error_code,
             error_message=payload.meta_review_run.error_message,
         )
+        summary = payload.meta_review_run.summary
+        if summary and summary.synthesized_by_llm is not None:
+            run_data["verdict_snapshot"] = summary.model_dump(
+                include={"verdict", "bottom_line", "top_blockers", "synthesized_by_llm"}
+            )
         if payload.meta_review_run.queued_at is not None:
             run_data["queued_at"] = payload.meta_review_run.queued_at
         if payload.meta_review_run.running_at is not None:

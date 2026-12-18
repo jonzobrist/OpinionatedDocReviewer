@@ -103,9 +103,11 @@ class ReviewJob(Base):
         Integer, ForeignKey("document_versions.id", ondelete="CASCADE"), index=True
     )
     status: Mapped[str] = mapped_column(String(50), default="queued")
+    status_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     trigger: Mapped[str] = mapped_column(String(50), default="auto")
     provider: Mapped[str] = mapped_column(String(50), default="openai")
     model: Mapped[str] = mapped_column(String(200), default="gpt-4o-mini")
+    input_prefix_chars: Mapped[int | None] = mapped_column(Integer, nullable=True)
     quality_telemetry: Mapped[dict] = mapped_column(JSON, default=dict)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime, default=None)
     created_at: Mapped[datetime] = mapped_column(
@@ -154,6 +156,7 @@ class MetaReviewRun(Base):
     review_job_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("review_jobs.id", ondelete="SET NULL"), index=True, default=None
     )
+    verdict_snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     input_hash: Mapped[str] = mapped_column(String(128), index=True)
     status: Mapped[str] = mapped_column(String(32), default="queued")
     queued_at: Mapped[datetime | None] = mapped_column(

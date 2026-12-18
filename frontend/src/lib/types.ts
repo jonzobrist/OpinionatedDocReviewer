@@ -40,15 +40,26 @@ export type DocumentCommitRead = {
 };
 
 export type SystemStatus = {
+  auth?: { mode: string; oidc_issuer_missing: boolean };
   redis: { ok: boolean; error: string | null };
-  llm?: { provider: string; ok: boolean; error: string | null; model?: string | null };
+  llm?: { setup_required?: boolean; provider: string; ok: boolean; error: string | null; model?: string | null };
   openai: { ok: boolean };
   review_queue: string;
   doc_repo_enabled: boolean;
 };
 
 export type SystemConfigRead = {
-  llm_provider: 'openai' | 'bedrock';
+  llm_provider: 'openai' | 'bedrock' | 'anthropic' | 'xai' | 'deepseek' | 'zai';
+  provider_endpoints: Record<string, string>;
+  anthropic_model: string;
+  anthropic_api_key_set: boolean;
+  xai_model: string;
+  xai_api_key_set: boolean;
+  deepseek_model: string;
+  deepseek_api_key_set: boolean;
+  zai_model: string;
+  zai_api_key_set: boolean;
+
   openai_model: string;
   openai_max_tokens: number;
   openai_temperature: number;
@@ -135,6 +146,7 @@ export type CommentRead = {
 };
 
 export type ReviewJobRead = {
+  status_message?: string | null;
   id: number;
   tenant_id: string;
   document_version_id: number;

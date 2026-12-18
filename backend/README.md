@@ -20,7 +20,7 @@ python -m app.worker
   - `AUTH_MODE=oidc`: requires `Authorization: Bearer <token>`
   - `AUTH_MODE=header`: accepts `X-Tenant-Id` / `X-User-Email` headers
 - Port is configurable via `PORT` (default `8006`).
-- Configure provider via `LLM_PROVIDER=openai|bedrock`.
+- Configure provider via `LLM_PROVIDER=openai|bedrock|anthropic|xai|deepseek|zai`.
 - OpenAI: set `OPENAI_API_KEY`.
 - Bedrock: set `BEDROCK_MODEL_ID`, `BEDROCK_REGION`, and AWS credentials (env/IAM role or Bedrock-specific keys).
 - Review jobs are enqueued to Redis and processed by the worker.
@@ -33,6 +33,8 @@ You can configure provider values in either:
 - `backend/.env`
 - `backend/config.toml`
 - UI `System` panel (`http://localhost:3000`) for runtime config updates
+
+The [provider table](../README.md#llm-provider-setup) lists the six model presets and credential settings.
 
 ### OpenAI
 
@@ -64,7 +66,7 @@ Required:
 
 ```bash
 LLM_PROVIDER=bedrock
-BEDROCK_MODEL_ID=anthropic.claude-3-5-haiku-20241022-v1:0
+BEDROCK_MODEL_ID=us.amazon.nova-lite-v1:0
 BEDROCK_REGION=us-east-1
 ```
 
@@ -213,3 +215,31 @@ a group in the same tenant.
 Meta-review creation and ensure (including force/reuse requests) require editor
 permission on the owning document. Latest-result reads require viewer permission,
 including metadata-only requests. Explicit deny policies still override grants.
+
+### Reviewer failures and retries
+
+Each reviewer gets up to three provider attempts per run. Connection failures,
+timeouts, throttling and temporary service errors use one- and two-second backoffs.
+Authentication and other permanent request failures stop immediately. The review
+job API reports `retrying` with the next attempt number in `status_message`.
+Successful reviewers keep their findings. A run with mixed outcomes ends as
+`partial`, and a run where every reviewer failed ends as `failed`.
+Individual reviewer errors show the cause and attempt count. Retry on an error
+card starts a fresh bounded attempt sequence for that reviewer. Synthesis resumes
+when the failed reviewers have recovered.
+
+When the review workspace detects missing provider configuration, it opens
+System Configuration. An administrator can select a provider, enter the
+model and credentials, and save. Bedrock can also use the AWS credential chain.
+The configured indicator checks for configuration and credentials. Live model
+access is exercised by a review. Queue workers reload provider configuration for
+each new job. The API and worker must share the settings file, and deployed
+environment overrides still take precedence when workers load it.
+
+Only the base path `/` redirects to System Configuration when provider setup is
+required. Direct visits to other pages stay on the requested route. System shows
+the same six provider presets before and after authentication. Saving an admin
+token for the same connection preserves provider edits and enables saving once
+the settings request succeeds. In OIDC mode, configure the backend issuer,
+save an administrator access token in Client Connection, then return to Admin
+to add a user. Add User displays its result beside the form.

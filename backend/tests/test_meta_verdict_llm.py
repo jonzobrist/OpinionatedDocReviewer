@@ -12,18 +12,13 @@ Exercises the three flows:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import json
 
 import pytest
 
-from app.api import meta_reviews as meta_reviews_api
+from app.reviews import verdict as verdict_service
 from app.core.config import settings
-
-
-@dataclass
-class FakeSource:
-    comment_id: int = 1
 
 
 @dataclass
@@ -33,15 +28,6 @@ class FakeMetaComment:
     priority: str = "high"
     impact: str = "medium"
     confidence: float = 0.7
-    start_offset: int = 0
-    end_offset: int = 10
-    sources: list[FakeSource] = field(default_factory=list)
-
-
-@dataclass
-class FakeRun:
-    status: str = "completed"
-    comments: list[FakeMetaComment] = field(default_factory=list)
 
 
 def _comment(id_: int = 1, priority: str = "high") -> FakeMetaComment:
@@ -51,7 +37,6 @@ def _comment(id_: int = 1, priority: str = "high") -> FakeMetaComment:
         priority=priority,
         impact="high",
         confidence=0.85,
-        sources=[FakeSource(comment_id=id_ * 100)],
     )
 
 
@@ -73,10 +58,9 @@ def test_happy_path_llm_verdict_populates_bottom_line_and_blockers(monkeypatch):
             ],
         }
     )
-    monkeypatch.setattr(meta_reviews_api, "generate_completion", lambda _: llm_json)
+    monkeypatch.setattr(verdict_service, "generate_completion", lambda _: llm_json)
 
-    run = FakeRun(comments=[_comment(1), _comment(2, priority="medium")])
-    payload = meta_reviews_api._build_summary_payload(run, content="# Intro\n\nBody paragraph.")
+    payload = verdict_service.generate_verdict([_comment(1), _comment(2, priority="medium")], content="# Intro\n\nBody paragraph.")
 
     assert payload is not None
     assert payload["verdict"] == "problems"
@@ -86,9 +70,6 @@ def test_happy_path_llm_verdict_populates_bottom_line_and_blockers(monkeypatch):
         "Missing rate-limit numbers",
     ]
     assert payload["synthesized_by_llm"] is True
-    # Deterministic surfaces still come from the helpers.
-    assert len(payload["attention_points"]) == 2
-    assert payload["attention_points"][0]["meta_comment_id"] == 1
 
 
 def test_provider_error_falls_back_to_rule_based_verdict(monkeypatch):
@@ -97,12 +78,11 @@ def test_provider_error_falls_back_to_rule_based_verdict(monkeypatch):
     def fail(_prompt: str) -> str:
         raise LLMProviderError("provider down")
 
-    monkeypatch.setattr(meta_reviews_api, "generate_completion", fail)
+    monkeypatch.setattr(verdict_service, "generate_completion", fail)
 
     # One high-priority / high-impact / high-confidence comment → rule
     # classifies as problems (see _verdict_for_comments).
-    run = FakeRun(comments=[_comment(1)])
-    payload = meta_reviews_api._build_summary_payload(run, content="Body.")
+    payload = verdict_service.generate_verdict([_comment(1)], content="Body.")
 
     assert payload is not None
     assert payload["verdict"] == "problems"
@@ -113,13 +93,12 @@ def test_provider_error_falls_back_to_rule_based_verdict(monkeypatch):
 
 def test_malformed_json_response_falls_back(monkeypatch):
     monkeypatch.setattr(
-        meta_reviews_api,
+        verdict_service,
         "generate_completion",
         lambda _: "this is not json at all",
     )
 
-    run = FakeRun(comments=[_comment(1, priority="medium")])
-    payload = meta_reviews_api._build_summary_payload(run, content="Body.")
+    payload = verdict_service.generate_verdict([_comment(1, priority="medium")], content="Body.")
 
     assert payload is not None
     # One medium-priority comment → rule verdict is review_needed.
@@ -130,13 +109,12 @@ def test_malformed_json_response_falls_back(monkeypatch):
 
 def test_invalid_verdict_token_falls_back(monkeypatch):
     monkeypatch.setattr(
-        meta_reviews_api,
+        verdict_service,
         "generate_completion",
         lambda _: json.dumps({"verdict": "meh", "bottom_line": "bad", "top_blockers": []}),
     )
 
-    run = FakeRun(comments=[_comment(1)])
-    payload = meta_reviews_api._build_summary_payload(run, content="Body.")
+    payload = verdict_service.generate_verdict([_comment(1)], content="Body.")
 
     assert payload is not None
     assert payload["synthesized_by_llm"] is False
@@ -152,10 +130,9 @@ def test_flag_disabled_skips_llm_path(monkeypatch):
         call_count["n"] += 1
         return "{}"
 
-    monkeypatch.setattr(meta_reviews_api, "generate_completion", counting)
+    monkeypatch.setattr(verdict_service, "generate_completion", counting)
 
-    run = FakeRun(comments=[_comment(1)])
-    payload = meta_reviews_api._build_summary_payload(run, content="Body.")
+    payload = verdict_service.generate_verdict([_comment(1)], content="Body.")
 
     assert payload is not None
     assert payload["synthesized_by_llm"] is False
@@ -170,10 +147,9 @@ def test_response_wrapped_in_markdown_fence_is_still_parsed(monkeypatch):
             "top_blockers": [],
         }
     ) + "\n```"
-    monkeypatch.setattr(meta_reviews_api, "generate_completion", lambda _: fenced)
+    monkeypatch.setattr(verdict_service, "generate_completion", lambda _: fenced)
 
-    run = FakeRun(comments=[_comment(1, priority="medium")])
-    payload = meta_reviews_api._build_summary_payload(run, content="Body.")
+    payload = verdict_service.generate_verdict([_comment(1, priority="medium")], content="Body.")
 
     assert payload is not None
     assert payload["verdict"] == "review_needed"
@@ -190,10 +166,9 @@ def test_empty_comments_short_circuits_to_rule_clean_verdict(monkeypatch):
         call_count["n"] += 1
         return "{}"
 
-    monkeypatch.setattr(meta_reviews_api, "generate_completion", counting)
+    monkeypatch.setattr(verdict_service, "generate_completion", counting)
 
-    run = FakeRun(comments=[])
-    payload = meta_reviews_api._build_summary_payload(run, content="Body.")
+    payload = verdict_service.generate_verdict([], content="Body.")
 
     assert payload is not None
     assert payload["verdict"] == "clean"

@@ -1,0 +1,5 @@
+ACL probe: document GET=403; meta create=201, latest=200, ensure=200
+Read-side inference probe: 2 identical latest GETs caused 2 verdict provider calls
+.Coverage probe: excluded tail classified clean by section helper
+.
+2 passed in 0.19s

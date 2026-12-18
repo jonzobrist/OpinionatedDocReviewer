@@ -3,6 +3,7 @@
 import React, { useEffect, useState } from 'react';
 
 import {
+  ApiError,
   apiFetch,
   DEFAULT_TENANT,
   getAccessToken,
@@ -33,14 +34,56 @@ type SystemPanelProps = {
 };
 
 type SecretField =
+  | 'anthropic_api_key'
+  | 'xai_api_key'
+  | 'deepseek_api_key'
+  | 'zai_api_key'
   | 'openai_api_key'
   | 'bedrock_aws_access_key_id'
   | 'bedrock_aws_secret_access_key'
   | 'bedrock_aws_session_token';
 
+const secretFields: Array<[SecretField, string, keyof SystemConfigRead]> = [
+  ['anthropic_api_key', 'Anthropic API key', 'anthropic_api_key_set'],
+  ['xai_api_key', 'xAI API key', 'xai_api_key_set'],
+  ['deepseek_api_key', 'DeepSeek API key', 'deepseek_api_key_set'],
+  ['zai_api_key', 'Z.AI API key', 'zai_api_key_set'],
+  ['openai_api_key', 'OpenAI API key', 'openai_api_key_set'],
+  ['bedrock_aws_access_key_id', 'AWS access key ID', 'bedrock_access_key_set'],
+  ['bedrock_aws_secret_access_key', 'AWS secret access key', 'bedrock_secret_key_set'],
+  ['bedrock_aws_session_token', 'AWS session token (optional)', 'bedrock_session_token_set'],
+];
+
+// Public setup defaults. Protected settings replace them after authentication.
+const providerDefaults = {
+  llm_provider: 'openai' as SystemConfigRead['llm_provider'],
+  openai_model: 'gpt-4o-mini',
+  anthropic_model: 'claude-haiku-4-5',
+  xai_model: 'grok-4.3',
+  deepseek_model: 'deepseek-flash',
+  zai_model: 'glm-5.3',
+  bedrock_model_id: 'us.amazon.nova-lite-v1:0',
+  bedrock_region: 'us-east-1',
+  openai_max_tokens: 700,
+  openai_timeout_seconds: 30,
+};
+
+const presetEndpoints = {
+  openai: 'https://api.openai.com/v1/responses',
+  bedrock: 'https://bedrock-runtime.{region}.amazonaws.com',
+  anthropic: 'https://api.anthropic.com/v1/messages',
+  xai: 'https://api.x.ai/v1/chat/completions',
+  deepseek: 'https://api.deepseek.com/chat/completions',
+  zai: 'https://api.z.ai/api/paas/v4/chat/completions',
+};
+
 function buildConfigPayload(config: SystemConfigRead): Record<string, unknown> {
   return {
     llm_provider: config.llm_provider,
+    anthropic_model: config.anthropic_model,
+    xai_model: config.xai_model,
+    deepseek_model: config.deepseek_model,
+    zai_model: config.zai_model,
     openai_model: config.openai_model,
     openai_max_tokens: config.openai_max_tokens,
     openai_temperature: config.openai_temperature,
@@ -83,6 +126,16 @@ export function SystemPanel({
   onSystemStatusRefresh,
 }: SystemPanelProps) {
   const [systemConfig, setSystemConfig] = useState<SystemConfigRead | null>(null);
+  const [providerEdits, setProviderEdits] = useState<Partial<typeof providerDefaults>>({});
+  const provider = { ...providerDefaults, ...systemConfig, ...providerEdits };
+  const endpoints = systemConfig?.provider_endpoints ?? presetEndpoints;
+  function editProvider(edits: Partial<typeof providerDefaults>) {
+    setProviderEdits(current => ({ ...current, ...edits }));
+  }
+  const [secrets, setSecrets] = useState<Partial<Record<SecretField, string>>>({});
+  const [saving, setSaving] = useState(false);
+  const [feedback, setFeedback] = useState('');
+  const [loadError, setLoadError] = useState('');
   const [workerMonitor, setWorkerMonitor] = useState<WorkerMonitorRead | null>(null);
   const [isWorkerMonitorLoading, setIsWorkerMonitorLoading] = useState(false);
   const [apiBase, setApiBaseState] = useState('');
@@ -99,8 +152,17 @@ export function SystemPanel({
     try {
       const cfg = await apiFetch<SystemConfigRead>('/settings');
       setSystemConfig(cfg);
+      setLoadError('');
     } catch (error) {
-      onError(normalizeError(error));
+      setSystemConfig(null);
+      const message = normalizeError(error);
+      if (error instanceof ApiError && error.status === 401) {
+        setLoadError('An administrator must authenticate. Save your access token in Client Connection below.');
+        return;
+      }
+      setLoadError(/admin role required|admin access denied/i.test(message)
+        ? 'Ask a system administrator to configure the LLM provider.'
+        : `Could not load provider settings. ${message}`);
     }
   }
 
@@ -132,44 +194,47 @@ export function SystemPanel({
   }, []);
 
   async function handleSystemConfigSave() {
-    if (!systemConfig) return;
+    if (!systemConfig || saving) return;
+    setSaving(true);
+    setFeedback('');
     try {
-      const payload = buildConfigPayload(systemConfig);
+      const payload = buildConfigPayload({ ...systemConfig, ...providerEdits });
+      for (const [field] of secretFields) {
+        if (secrets[field] !== undefined && field.startsWith(provider.llm_provider)) {
+          payload[field] = secrets[field];
+        }
+      }
       const next = await apiFetch<SystemConfigRead>('/settings', {
         method: 'PUT',
         body: JSON.stringify(payload),
       });
       setSystemConfig(next);
-      onStatus('Backend review settings saved.');
+      setProviderEdits({});
+      setSecrets({});
+      setFeedback('Settings saved.');
       onSystemStatusRefresh();
     } catch (error) {
-      onError(normalizeError(error));
-    }
-  }
-
-  async function handleSaveSecret(field: SecretField, value: string) {
-    if (!systemConfig) return;
-    try {
-      const payload = { ...buildConfigPayload(systemConfig), [field]: value };
-      const next = await apiFetch<SystemConfigRead>('/settings', {
-        method: 'PUT',
-        body: JSON.stringify(payload),
-      });
-      setSystemConfig(next);
-      onStatus('Secret updated.');
-      onSystemStatusRefresh();
-    } catch (error) {
-      onError(normalizeError(error));
+      setFeedback(`Save failed. ${normalizeError(error)}`);
+    } finally {
+      setSaving(false);
     }
   }
 
   function handleTenantSave() {
     const resolvedApiBase =
       apiBase.trim() || (typeof window !== 'undefined' ? `${window.location.origin}/api` : getApiBase());
+    if (resolvedApiBase !== getApiBase() || (tenantId || DEFAULT_TENANT) !== getTenantId()) {
+      setProviderEdits({});
+      setSecrets({});
+    }
     setTenantId(tenantId || DEFAULT_TENANT);
     setApiBase(resolvedApiBase);
     setAccessToken(accessToken);
     onStatus('Connection settings saved.');
+    setSystemConfig(null);
+    void loadSystemConfig();
+    void loadWorkerMonitor();
+    onSystemStatusRefresh();
     onTenantConnectionSaved();
   }
 
@@ -192,7 +257,7 @@ export function SystemPanel({
                     systemStatus && (systemStatus.llm?.ok ?? systemStatus.openai.ok) ? 'ok' : 'warn'
                   }`}
                 >
-                  LLM {systemStatus && (systemStatus.llm?.ok ?? systemStatus.openai.ok) ? 'OK' : 'Issue'}
+                  LLM {systemStatus ? (systemStatus.llm?.ok ?? systemStatus.openai.ok) ? 'configured' : 'needs attention' : 'checking'}
                 </span>
                 <span className={`status-pill ${workerMonitor?.redis_ok ? 'ok' : 'warn'}`}>
                   Workers {workerMonitor?.redis_ok ? 'Online' : 'Unavailable'}
@@ -200,54 +265,46 @@ export function SystemPanel({
               </div>
             </div>
 
-            {systemConfig && (
-              <div className="system-grid">
+            {systemStatus?.llm?.setup_required && (
+              <div role="status">Configure the LLM provider to start reviewing documents. {systemStatus.llm.error}</div>
+            )}
+            {!systemConfig && <div role="status">{loadError || 'Loading settings…'}</div>}
+            <div className="system-grid">
                 <section className="system-card">
-                  <div className="drawer-title">LLM Provider</div>
-                  <label className="subtle">Provider</label>
+                  <div className="drawer-title">Configure your providers</div>
+                  <label className="subtle" htmlFor="llm-provider">Provider</label>
                   <select
                     className="input"
-                    value={systemConfig.llm_provider}
-                    onChange={(event) =>
-                      setSystemConfig((prev) =>
-                        prev
-                          ? { ...prev, llm_provider: event.target.value as 'openai' | 'bedrock' }
-                          : prev
-                      )
-                    }
+                    id="llm-provider"
+                    value={provider.llm_provider}
+                    onChange={event => editProvider({ llm_provider: event.target.value as SystemConfigRead['llm_provider'] })}
                   >
                     <option value="openai">OpenAI</option>
-                    <option value="bedrock">AWS Bedrock</option>
+                    <option value="bedrock">Amazon Bedrock</option>
+                    <option value="anthropic">Anthropic</option>
+                    <option value="xai">xAI</option>
+                    <option value="deepseek">DeepSeek</option>
+                    <option value="zai">Z.AI</option>
                   </select>
                   <div className="spacer" />
-                  <label className="subtle">OpenAI Model</label>
-                  <input
-                    className="input"
-                    value={systemConfig.openai_model}
-                    onChange={(event) =>
-                      setSystemConfig((prev) =>
-                        prev ? { ...prev, openai_model: event.target.value } : prev
-                      )
-                    }
-                    placeholder="gpt-4o-mini"
-                  />
+                  {endpoints[provider.llm_provider] && (
+                    <p className="subtle">Provider endpoint <code>{endpoints[provider.llm_provider].replace('{region}', provider.bedrock_region)}</code></p>
+                  )}
+                  {provider.llm_provider !== 'bedrock' && <>
+                    <label className="subtle" htmlFor="provider-model">Model ID</label>
+                    <input className="input" id="provider-model"
+                      value={provider[`${provider.llm_provider}_model`]}
+                      onChange={(event) => editProvider({ [`${provider.llm_provider}_model`]: event.target.value })}
+                    />
+                  </>}
                   <div className="grid-two">
                     <div>
                       <label className="subtle">Max Tokens</label>
                       <input
                         className="input"
                         type="number"
-                        value={systemConfig.openai_max_tokens}
-                        onChange={(event) =>
-                          setSystemConfig((prev) =>
-                            prev
-                              ? {
-                                  ...prev,
-                                  openai_max_tokens: Math.max(1, Number(event.target.value) || 1)
-                                }
-                              : prev
-                          )
-                        }
+                        value={provider.openai_max_tokens}
+                        onChange={event => editProvider({ openai_max_tokens: Math.max(1, Number(event.target.value) || 1) })}
                       />
                     </div>
                     <div>
@@ -255,46 +312,33 @@ export function SystemPanel({
                       <input
                         className="input"
                         type="number"
-                        value={systemConfig.openai_timeout_seconds}
-                        onChange={(event) =>
-                          setSystemConfig((prev) =>
-                            prev
-                              ? {
-                                  ...prev,
-                                  openai_timeout_seconds: Math.max(1, Number(event.target.value) || 1)
-                                }
-                              : prev
-                          )
-                        }
+                        value={provider.openai_timeout_seconds}
+                        onChange={event => editProvider({ openai_timeout_seconds: Math.max(1, Number(event.target.value) || 1) })}
                       />
                     </div>
                   </div>
                   <div className="spacer" />
-                  <label className="subtle">Bedrock Model ID</label>
+                  {provider.llm_provider === 'bedrock' && <>
+                  <label className="subtle" htmlFor="bedrock-model">Bedrock Model ID</label>
                   <input
                     className="input"
-                    value={systemConfig.bedrock_model_id}
-                    onChange={(event) =>
-                      setSystemConfig((prev) =>
-                        prev ? { ...prev, bedrock_model_id: event.target.value } : prev
-                      )
-                    }
-                    placeholder="anthropic.claude-3-5-haiku-20241022-v1:0"
+                    id="bedrock-model"
+                    value={provider.bedrock_model_id}
+                    onChange={event => editProvider({ bedrock_model_id: event.target.value })}
+                    placeholder="us.amazon.nova-lite-v1:0"
                   />
                   <div className="spacer" />
-                  <label className="subtle">Bedrock Region</label>
+                  <label className="subtle" htmlFor="bedrock-region">Bedrock Region</label>
                   <input
                     className="input"
-                    value={systemConfig.bedrock_region}
-                    onChange={(event) =>
-                      setSystemConfig((prev) =>
-                        prev ? { ...prev, bedrock_region: event.target.value } : prev
-                      )
-                    }
+                    id="bedrock-region"
+                    value={provider.bedrock_region}
+                    onChange={event => editProvider({ bedrock_region: event.target.value })}
                     placeholder="us-east-1"
                   />
                   <div className="spacer" />
-                  <label className="toggle-row">
+                  </>}
+                  {systemConfig && <label className="toggle-row">
                     <input
                       type="checkbox"
                       checked={systemConfig.review_inline}
@@ -305,85 +349,31 @@ export function SystemPanel({
                       }
                     />
                     Run reviews inline (skip worker queue)
-                  </label>
+                  </label>}
                 </section>
 
                 <section className="system-card">
-                  <div className="drawer-title">Secrets</div>
-                  <div className="system-secret-row">
-                    <div className="subtle">OpenAI API Key</div>
-                    <button
-                      className="ghost-button"
-                      type="button"
-                      onClick={() => {
-                        const value = window.prompt(
-                          `OpenAI API key (${systemConfig.openai_api_key_set ? 'set' : 'not set'})`,
-                          ''
-                        );
-                        if (value !== null) {
-                          void handleSaveSecret('openai_api_key', value);
-                        }
-                      }}
-                    >
-                      {systemConfig.openai_api_key_set ? 'Update' : 'Set'}
-                    </button>
-                  </div>
-                  <div className="system-secret-row">
-                    <div className="subtle">Bedrock Access Key ID</div>
-                    <button
-                      className="ghost-button"
-                      type="button"
-                      onClick={() => {
-                        const value = window.prompt(
-                          `Bedrock access key (${systemConfig.bedrock_access_key_set ? 'set' : 'not set'})`,
-                          ''
-                        );
-                        if (value !== null) {
-                          void handleSaveSecret('bedrock_aws_access_key_id', value);
-                        }
-                      }}
-                    >
-                      {systemConfig.bedrock_access_key_set ? 'Update' : 'Set'}
-                    </button>
-                  </div>
-                  <div className="system-secret-row">
-                    <div className="subtle">Bedrock Secret Access Key</div>
-                    <button
-                      className="ghost-button"
-                      type="button"
-                      onClick={() => {
-                        const value = window.prompt(
-                          `Bedrock secret key (${systemConfig.bedrock_secret_key_set ? 'set' : 'not set'})`,
-                          ''
-                        );
-                        if (value !== null) {
-                          void handleSaveSecret('bedrock_aws_secret_access_key', value);
-                        }
-                      }}
-                    >
-                      {systemConfig.bedrock_secret_key_set ? 'Update' : 'Set'}
-                    </button>
-                  </div>
-                  <div className="system-secret-row">
-                    <div className="subtle">Bedrock Session Token (optional)</div>
-                    <button
-                      className="ghost-button"
-                      type="button"
-                      onClick={() => {
-                        const value = window.prompt(
-                          `Bedrock session token (${systemConfig.bedrock_session_token_set ? 'set' : 'not set'})`,
-                          ''
-                        );
-                        if (value !== null) {
-                          void handleSaveSecret('bedrock_aws_session_token', value);
-                        }
-                      }}
-                    >
-                      {systemConfig.bedrock_session_token_set ? 'Update' : 'Set'}
-                    </button>
-                  </div>
+                  <div className="drawer-title">Provider credentials</div>
+                  {provider.llm_provider === 'bedrock' && (
+                    <p className="subtle">Use the worker’s AWS role or enter AWS credentials here.</p>
+                  )}
+                  {secretFields.filter(([field]) => field.startsWith(provider.llm_provider)).map(([field, label, flag]) => (
+                    <div key={field} className="provider-secret">
+                      <label className="subtle" htmlFor={field}>{label}</label>
+                      <input id={field} className="input" type="password" autoComplete="new-password"
+                        placeholder={secrets[field] === '' ? 'Will clear on save' : systemConfig?.[flag] ? 'Configured' : 'Enter credential'}
+                        value={secrets[field] ?? ''}
+                        onChange={(event) => setSecrets({ ...secrets, [field]: event.target.value || undefined })}
+                      />
+                      {systemConfig?.[flag] && <button className="ghost-button" type="button"
+                        onClick={() => setSecrets({ ...secrets, [field]: secrets[field] === '' ? undefined : '' })}>
+                        {secrets[field] === '' ? 'Undo clear' : 'Clear credential'}
+                      </button>}
+                    </div>
+                  ))}
                 </section>
 
+              {systemConfig && (<>
                 <section className="system-card">
                   <div className="drawer-title">Queue Monitor</div>
                   <div className="queue-stats-grid">
@@ -845,8 +835,12 @@ export function SystemPanel({
                   </label>
                 </section>
 
-                <section className="system-card">
+              </>)}
+                <section className="system-card" id="client-connection">
                   <div className="drawer-title">Client Connection</div>
+                  {systemStatus?.auth?.oidc_issuer_missing && (
+                    <p role="status">To use an administrator token, configure OIDC_ISSUER_URL on the backend and restart the API.</p>
+                  )}
                   <label className="subtle">API Base</label>
                   <input
                     className="input"
@@ -866,6 +860,8 @@ export function SystemPanel({
                   <label className="subtle">OIDC/JWT Access Token</label>
                   <input
                     className="input"
+                    type="password"
+                    aria-label="OIDC/JWT Access Token"
                     value={accessToken}
                     onChange={(event) => setAccessTokenState(event.target.value)}
                     placeholder="Paste bearer token (stored in localStorage)"
@@ -876,11 +872,11 @@ export function SystemPanel({
                   </button>
                 </section>
               </div>
-            )}
 
             <div className="system-footer">
-              <button className="primary-button" type="button" onClick={() => void handleSystemConfigSave()}>
-                Save Backend Settings
+              <span role="status">{feedback}</span>
+              <button className="primary-button" disabled={!systemConfig || saving} type="button" onClick={() => void handleSystemConfigSave()}>
+                {saving ? 'Saving…' : 'Save Backend Settings'}
               </button>
             </div>
           </div>

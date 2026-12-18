@@ -4,6 +4,15 @@ from pydantic import BaseModel, Field
 
 
 class SystemConfigRead(BaseModel):
+    provider_endpoints: dict[str, str]
+    anthropic_model: str
+    anthropic_api_key_set: bool
+    xai_model: str
+    xai_api_key_set: bool
+    deepseek_model: str
+    deepseek_api_key_set: bool
+    zai_model: str
+    zai_api_key_set: bool
     llm_provider: str
     openai_model: str
     openai_max_tokens: int
@@ -43,7 +52,15 @@ class SystemConfigRead(BaseModel):
 
 
 class SystemConfigUpdate(BaseModel):
-    llm_provider: str = Field(pattern="^(openai|bedrock)$")
+    anthropic_model: str | None = Field(default=None, min_length=1, max_length=256)
+    anthropic_api_key: str | None = None
+    xai_model: str | None = Field(default=None, min_length=1, max_length=256)
+    xai_api_key: str | None = None
+    deepseek_model: str | None = Field(default=None, min_length=1, max_length=256)
+    deepseek_api_key: str | None = None
+    zai_model: str | None = Field(default=None, min_length=1, max_length=256)
+    zai_api_key: str | None = None
+    llm_provider: str = Field(pattern="^(openai|bedrock|anthropic|xai|deepseek|zai)$")
     openai_model: str
     openai_max_tokens: int = Field(ge=1, le=8192)
     openai_temperature: float = Field(ge=0.0, le=2.0)
